@@ -4544,6 +4544,78 @@ class SubscriberGovernance:
             subscription_version=int(subscription["version"]),
         )
 
+    def _run_holds_verified_reconciliation(
+        self,
+        connection: sqlite3.Connection,
+        organization_id: str,
+        run_id: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """True when the run's stored identity is the acquired form of the declared target.
+
+        Applies the same rules as reconcile_worker_target_identity, using only what the
+        dispatch committed to: nothing supplied by the caller is trusted.
+        """
+        row = connection.execute(
+            """
+            SELECT x.target_identity_json, x.target_identity_digest, d.target_json
+            FROM runs x
+            JOIN subscriber_run_dispatches d
+              ON d.run_id = x.run_id AND d.organization_id = x.tenant_id
+            WHERE x.tenant_id = ? AND x.run_id = ?
+            """,
+            (organization_id, run_id),
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            target_data = json.loads(str(row["target_identity_json"]))
+            spec = json.loads(str(row["target_json"]))
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(target_data, dict) or not isinstance(spec, dict):
+            return False
+        if "declared_identity_digest" in target_data:
+            return False  # still the declared form: nothing was reconciled
+        if (
+            sha256_json(target_data) != str(row["target_identity_digest"])
+            or canonical_json(target_data) != str(row["target_identity_json"])
+        ):
+            return False
+        declared_artifact = spec.get("artifact_sha256")
+        declared_commit = spec.get("source_commit")
+        declared_type = spec.get("type")
+        try:
+            declared_digest = declared_target_identity_digest(
+                organization_id,
+                str(declared_type),
+                declared_artifact,
+                declared_commit,
+                str(binding["target_reference"]),
+            )
+        except (TypeError, ValueError):
+            return False
+        if declared_digest != binding["target_identity_digest"]:
+            return False
+        exact_git_commitment = (
+            declared_type == "git"
+            and declared_artifact is None
+            and is_exact_git_commit(declared_commit)
+        )
+        common_identity_matches = (
+            target_data.get("tenant_id") == organization_id
+            and target_data.get("target_type") == declared_type
+            and target_data.get("canonical_ref") == binding["target_reference"]
+            and target_data.get("source_commit") == declared_commit
+        )
+        artifact_matches = (
+            exact_git_commitment and isinstance(target_data.get("artifact_sha256"), str)
+        ) or (
+            declared_artifact is not None
+            and target_data.get("artifact_sha256") == declared_artifact
+        )
+        return bool(common_identity_matches and artifact_matches)
+
     def claim_worker_run(
         self,
         *,
@@ -4618,6 +4690,56 @@ class SubscriberGovernance:
                 binding["run_state"],
                 binding["project_status"],
             )
+            if (
+                actual != expected
+                and actual[:6] + actual[7:] == expected[:6] + expected[7:]
+                and self._run_holds_verified_reconciliation(
+                    connection, organization_id, run_id, binding
+                )
+            ):
+                # An earlier attempt acquired the target and rewrote the run's identity,
+                # then lost its claim before the reservation was updated (lease lapsed
+                # during acquisition). The run was requeued with the acquired digest while
+                # the reservation kept the declared one, and every retry was refused here:
+                # 12 production runs stuck this way between 2026-10-09 and 2026-12-02.
+                # The stored identity is accepted only after it is re-verified against the
+                # dispatch commitment. The reservation is moved to the acquired digest here,
+                # in the claim transaction: the run no longer carries its declared form, so
+                # the worker will not run its own reconciliation step again.
+                self._append_audit(
+                    connection,
+                    organization_id=organization_id,
+                    actor_ref="certforge.run-worker",
+                    action="certification.worker_claim_prior_reconciliation_accepted",
+                    resource_type="certification",
+                    resource_id=run_id,
+                    outcome="allowed",
+                    details={
+                        "declared_digest": binding["target_identity_digest"],
+                        "run_target_identity_digest": binding["run_target_identity_digest"],
+                    },
+                )
+                cursor = connection.execute(
+                    """
+                    UPDATE subscriber_run_reservations
+                    SET target_identity_digest = ?, updated_at = ?
+                    WHERE organization_id = ? AND run_id = ? AND idempotency_key = ?
+                      AND state = 'BOUND' AND target_identity_digest = ?
+                    """,
+                    (
+                        binding["run_target_identity_digest"],
+                        now,
+                        organization_id,
+                        run_id,
+                        binding["idempotency_key"],
+                        binding["target_identity_digest"],
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubscriberError(409, "worker_target_reconciliation_conflict")
+                binding = dict(binding)
+                binding["target_identity_digest"] = binding["run_target_identity_digest"]
+                actual = expected
             if actual != expected:
                 raise SubscriberError(409, "worker_run_binding_conflict")
             if binding["policy_version"] != policy_version:
