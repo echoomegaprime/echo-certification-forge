@@ -3960,6 +3960,61 @@ class SubscriberGovernance:
                 outcome="allowed",
             )
 
+    def _terminalize_unstarted_run(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        run_id: str,
+        organization_id: str,
+        idempotency_key: str,
+        metered_at: str,
+        now_text: str,
+        actor: str,
+        reason: str,
+    ) -> None:
+        """Finish a QUEUED run whose dispatch gave up before execution started (fleet #49604).
+
+        Same outcome as lease-expiry exhaustion in _recover_expired_dispatches: the run becomes
+        INFRASTRUCTURE_FAILURE / INFRA_FAILED, its BOUND reservation is released and the metered
+        run is compensated. The compensation uses the same 'dispatch-crash' key, so a run is
+        never compensated twice whichever path reaches it first.
+        """
+        self._transition_run_with_connection(
+            connection,
+            run_id,
+            organization_id,
+            "QUEUED",
+            "INFRASTRUCTURE_FAILURE",
+            actor,
+            reason,
+            "p7.subscriber",
+            now_text,
+        )
+        connection.execute(
+            """
+            UPDATE runs SET run_outcome = 'INFRA_FAILED', updated_at = ?
+            WHERE run_id = ? AND tenant_id = ?
+            """,
+            (now_text, run_id, organization_id),
+        )
+        connection.execute(
+            """
+            UPDATE subscriber_run_reservations
+            SET state = 'RELEASED', updated_at = ?
+            WHERE run_id = ? AND organization_id = ? AND state = 'BOUND'
+            """,
+            (now_text, run_id, organization_id),
+        )
+        self._compensate_crash_meter(
+            connection,
+            organization_id,
+            idempotency_key,
+            run_id,
+            metered_at,
+            key_prefix="dispatch-crash",
+            reason="dispatch_attempts_exhausted_before_execution_start",
+        )
+
     def _recover_expired_dispatches(
         self, connection: sqlite3.Connection, now: datetime
     ) -> int:
@@ -4099,7 +4154,61 @@ class SubscriberGovernance:
                     "meter_compensated": next_state == "FAILED",
                 },
             )
-        return terminalized + len(rows)
+        # Runs orphaned before fleet #49604: dispatch FAILED, run still QUEUED, reservation BOUND.
+        # Once terminalized they no longer match, so this pass is idempotent.
+        orphans = connection.execute(
+            """
+            SELECT d.run_id, d.organization_id, d.idempotency_key, d.attempts, d.last_error,
+                   COALESCE(
+                       (
+                           SELECT u.occurred_at
+                           FROM subscriber_usage_events u
+                           WHERE u.organization_id = d.organization_id
+                             AND u.meter = 'certification_runs'
+                             AND u.idempotency_key = d.idempotency_key
+                             AND u.quantity > 0
+                           LIMIT 1
+                       ),
+                       d.created_at
+                   ) AS metered_at
+            FROM subscriber_run_dispatches AS d
+            JOIN subscriber_run_reservations AS r
+              ON r.run_id = d.run_id
+             AND r.organization_id = d.organization_id
+            JOIN runs
+              ON runs.run_id = d.run_id
+             AND runs.tenant_id = d.organization_id
+            WHERE d.state = 'FAILED'
+              AND r.state = 'BOUND'
+              AND runs.state = 'QUEUED'
+            """
+        ).fetchall()
+        for row in orphans:
+            self._terminalize_unstarted_run(
+                connection,
+                run_id=str(row["run_id"]),
+                organization_id=str(row["organization_id"]),
+                idempotency_key=str(row["idempotency_key"]),
+                metered_at=str(row["metered_at"]),
+                now_text=now_text,
+                actor="certforge.dispatch-recovery",
+                reason="dispatch_failed_run_orphaned",
+            )
+            self._append_audit(
+                connection,
+                organization_id=str(row["organization_id"]),
+                actor_ref="certforge.dispatch-recovery",
+                action="certification.dispatch_orphan_reconciled",
+                resource_type="certification",
+                resource_id=str(row["run_id"]),
+                outcome="allowed",
+                details={
+                    "attempts": int(row["attempts"]),
+                    "last_error": row["last_error"],
+                    "meter_compensated": True,
+                },
+            )
+        return terminalized + len(rows) + len(orphans)
 
     def claim_dispatch(
         self,
@@ -4296,6 +4405,21 @@ class SubscriberGovernance:
                 state = "FAILED"
             elif error is not None and int(row["attempts"]) < self.policy.max_dispatch_attempts:
                 state = "PENDING"
+            elif error is not None and run_state == "QUEUED" and row["reservation_state"] == "BOUND":
+                # Last attempt failed before execution started (for example
+                # subscriber_worker_claim_denied). Marking only the dispatch FAILED left the run
+                # QUEUED forever and uncompensated (fleet #49604).
+                self._terminalize_unstarted_run(
+                    connection,
+                    run_id=dispatch.run_id,
+                    organization_id=dispatch.organization_id,
+                    idempotency_key=str(row["idempotency_key"]),
+                    metered_at=str(row["metered_at"]),
+                    now_text=now,
+                    actor="certforge.dispatcher",
+                    reason="dispatch_attempts_exhausted",
+                )
+                state = "FAILED"
             else:
                 state = "FAILED"
             connection.execute(
@@ -4420,6 +4544,78 @@ class SubscriberGovernance:
             subscription_version=int(subscription["version"]),
         )
 
+    def _run_holds_verified_reconciliation(
+        self,
+        connection: sqlite3.Connection,
+        organization_id: str,
+        run_id: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """True when the run's stored identity is the acquired form of the declared target.
+
+        Applies the same rules as reconcile_worker_target_identity, using only what the
+        dispatch committed to: nothing supplied by the caller is trusted.
+        """
+        row = connection.execute(
+            """
+            SELECT x.target_identity_json, x.target_identity_digest, d.target_json
+            FROM runs x
+            JOIN subscriber_run_dispatches d
+              ON d.run_id = x.run_id AND d.organization_id = x.tenant_id
+            WHERE x.tenant_id = ? AND x.run_id = ?
+            """,
+            (organization_id, run_id),
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            target_data = json.loads(str(row["target_identity_json"]))
+            spec = json.loads(str(row["target_json"]))
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(target_data, dict) or not isinstance(spec, dict):
+            return False
+        if "declared_identity_digest" in target_data:
+            return False  # still the declared form: nothing was reconciled
+        if (
+            sha256_json(target_data) != str(row["target_identity_digest"])
+            or canonical_json(target_data) != str(row["target_identity_json"])
+        ):
+            return False
+        declared_artifact = spec.get("artifact_sha256")
+        declared_commit = spec.get("source_commit")
+        declared_type = spec.get("type")
+        try:
+            declared_digest = declared_target_identity_digest(
+                organization_id,
+                str(declared_type),
+                declared_artifact,
+                declared_commit,
+                str(binding["target_reference"]),
+            )
+        except (TypeError, ValueError):
+            return False
+        if declared_digest != binding["target_identity_digest"]:
+            return False
+        exact_git_commitment = (
+            declared_type == "git"
+            and declared_artifact is None
+            and is_exact_git_commit(declared_commit)
+        )
+        common_identity_matches = (
+            target_data.get("tenant_id") == organization_id
+            and target_data.get("target_type") == declared_type
+            and target_data.get("canonical_ref") == binding["target_reference"]
+            and target_data.get("source_commit") == declared_commit
+        )
+        artifact_matches = (
+            exact_git_commitment and isinstance(target_data.get("artifact_sha256"), str)
+        ) or (
+            declared_artifact is not None
+            and target_data.get("artifact_sha256") == declared_artifact
+        )
+        return bool(common_identity_matches and artifact_matches)
+
     def claim_worker_run(
         self,
         *,
@@ -4494,6 +4690,56 @@ class SubscriberGovernance:
                 binding["run_state"],
                 binding["project_status"],
             )
+            if (
+                actual != expected
+                and actual[:6] + actual[7:] == expected[:6] + expected[7:]
+                and self._run_holds_verified_reconciliation(
+                    connection, organization_id, run_id, binding
+                )
+            ):
+                # An earlier attempt acquired the target and rewrote the run's identity,
+                # then lost its claim before the reservation was updated (lease lapsed
+                # during acquisition). The run was requeued with the acquired digest while
+                # the reservation kept the declared one, and every retry was refused here:
+                # 12 production runs stuck this way between 2026-10-09 and 2026-12-02.
+                # The stored identity is accepted only after it is re-verified against the
+                # dispatch commitment. The reservation is moved to the acquired digest here,
+                # in the claim transaction: the run no longer carries its declared form, so
+                # the worker will not run its own reconciliation step again.
+                self._append_audit(
+                    connection,
+                    organization_id=organization_id,
+                    actor_ref="certforge.run-worker",
+                    action="certification.worker_claim_prior_reconciliation_accepted",
+                    resource_type="certification",
+                    resource_id=run_id,
+                    outcome="allowed",
+                    details={
+                        "declared_digest": binding["target_identity_digest"],
+                        "run_target_identity_digest": binding["run_target_identity_digest"],
+                    },
+                )
+                cursor = connection.execute(
+                    """
+                    UPDATE subscriber_run_reservations
+                    SET target_identity_digest = ?, updated_at = ?
+                    WHERE organization_id = ? AND run_id = ? AND idempotency_key = ?
+                      AND state = 'BOUND' AND target_identity_digest = ?
+                    """,
+                    (
+                        binding["run_target_identity_digest"],
+                        now,
+                        organization_id,
+                        run_id,
+                        binding["idempotency_key"],
+                        binding["target_identity_digest"],
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubscriberError(409, "worker_target_reconciliation_conflict")
+                binding = dict(binding)
+                binding["target_identity_digest"] = binding["run_target_identity_digest"]
+                actual = expected
             if actual != expected:
                 raise SubscriberError(409, "worker_run_binding_conflict")
             if binding["policy_version"] != policy_version:
