@@ -78,7 +78,7 @@ def test_oserror_is_retried_too():
     heartbeat.assert_active()
 
 
-def test_storage_failure_longer_than_the_lease_is_reported():
+def test_storage_failure_past_the_retry_window_is_reported():
     governance = _Governance([sqlite3.OperationalError("locked")] * 10_000, lease=0.15)
     heartbeat = _ClaimHeartbeat(governance, _claim())
     _run_for(heartbeat, 0.5)
@@ -87,6 +87,18 @@ def test_storage_failure_longer_than_the_lease_is_reported():
     with pytest.raises(SubscriberError) as caught:
         heartbeat.assert_active()
     assert caught.value.code == "worker_run_heartbeat_storage_failed"
+
+
+def test_lost_storage_is_reported_within_a_third_of_the_lease():
+    governance = _Governance([sqlite3.OperationalError("locked")] * 10_000, lease=0.9)
+    heartbeat = _ClaimHeartbeat(governance, _claim())
+    heartbeat.start()
+    time.sleep(0.5)  # past lease / 3 (0.3 s), well short of the lease (0.9 s)
+    try:
+        with pytest.raises(SubscriberError):
+            heartbeat.assert_active()
+    finally:
+        heartbeat.stop()
 
 
 def test_governance_refusal_is_final_and_not_retried():

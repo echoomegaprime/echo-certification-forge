@@ -53,6 +53,7 @@ _PRODUCTION_MANIFEST_SHA256 = (
     "08ba068ceb3e14bfed2690337edbb94c546e3e0a1a89b1321f7657653d8eea43"
 )
 _HEARTBEAT_RETRY_SECONDS = 1.0
+_HEARTBEAT_RETRY_LEASE_FRACTION = 1 / 3
 
 
 class _ClaimHeartbeat:
@@ -86,8 +87,11 @@ class _ClaimHeartbeat:
                 # A busy or briefly unreachable database is not a lost claim. One missed
                 # renewal used to end this thread for good; the 30 s lease then lapsed
                 # during a long acquisition and the run was requeued unclaimable. Keep
-                # trying, quickly, for as long as the lease could still be alive.
-                if time.monotonic() - last_renewed >= lease:
+                # trying, quickly, but only for the first third of the lease: storage that
+                # stays lost must still fence the customer process well before the lease
+                # itself runs out (test_heartbeat_storage_loss_terminates_customer_process_
+                # before_signing).
+                if time.monotonic() - last_renewed >= lease * _HEARTBEAT_RETRY_LEASE_FRACTION:
                     self._failure_code = "worker_run_heartbeat_storage_failed"
                     self._failed.set()
                     return
