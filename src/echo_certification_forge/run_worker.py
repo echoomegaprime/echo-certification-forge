@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -51,6 +52,10 @@ _PRODUCTION_MANIFEST_ID = "certforge.release-strict.v2"
 _PRODUCTION_MANIFEST_SHA256 = (
     "08ba068ceb3e14bfed2690337edbb94c546e3e0a1a89b1321f7657653d8eea43"
 )
+_HEARTBEAT_RETRY_SECONDS = 1.0
+_HEARTBEAT_RETRY_LEASE_FRACTION = 1 / 3
+
+
 class _ClaimHeartbeat:
     def __init__(self, governance: SubscriberGovernance, claim) -> None:
         self._governance = governance
@@ -65,18 +70,35 @@ class _ClaimHeartbeat:
         )
 
     def _run(self) -> None:
-        interval = self._governance.policy.worker_heartbeat_interval_seconds
-        while not self._stop.wait(interval):
+        policy = self._governance.policy
+        interval = policy.worker_heartbeat_interval_seconds
+        lease = policy.worker_claim_lease_seconds
+        last_renewed = time.monotonic()
+        wait = interval
+        while not self._stop.wait(wait):
             try:
                 self._governance.heartbeat_worker_claim(self._claim)
             except SubscriberError as exc:
+                # Governance refused the renewal: the claim is gone, do not retry.
                 self._failure_code = exc.code
                 self._failed.set()
                 return
             except (OSError, sqlite3.Error):
-                self._failure_code = "worker_run_heartbeat_storage_failed"
-                self._failed.set()
-                return
+                # A busy or briefly unreachable database is not a lost claim. One missed
+                # renewal used to end this thread for good; the 30 s lease then lapsed
+                # during a long acquisition and the run was requeued unclaimable. Keep
+                # trying, quickly, but only for the first third of the lease: storage that
+                # stays lost must still fence the customer process well before the lease
+                # itself runs out (test_heartbeat_storage_loss_terminates_customer_process_
+                # before_signing).
+                if time.monotonic() - last_renewed >= lease * _HEARTBEAT_RETRY_LEASE_FRACTION:
+                    self._failure_code = "worker_run_heartbeat_storage_failed"
+                    self._failed.set()
+                    return
+                wait = min(float(interval), _HEARTBEAT_RETRY_SECONDS)
+                continue
+            last_renewed = time.monotonic()
+            wait = interval
 
     def start(self) -> None:
         self._thread.start()
