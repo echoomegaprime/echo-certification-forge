@@ -44,3 +44,26 @@ the submitted reservation—not source constants in the worker—defines the acc
 The historical `6a7a8da4` / `1bdef4...face55` pair appears only in tests as the first live
 acceptance fixture. Advancing Desktop sources require a new exact submit and credential,
 not a CertForge code change.
+
+## Windows host commissioning
+
+QUENCH hosts the Windows package observer. HAMMER runs Linux. Keep a separate worker
+identity on each host. Use the installed worker to check the actual installer against a
+pinned checkout before sending a production job. Supply the digest and commit from the
+candidate receipt and keep the installer inside that checkout.
+
+```powershell
+python -m echo_certification_forge.windows_package_worker inspect `
+  --artifact $installer --source-root $checkout --reference $reference `
+  --artifact-sha256 $expectedDigest --source-commit $expectedCommit
+```
+
+The command reports the measured worker image, artifact digest, source revision and
+Windows Authenticode result as JSON. A successful inspection of an unsigned installer
+reports `NotSigned` and `ready_candidate: false`. The production run still requires
+the enrolled worker identity and the control plane's short-lived credential.
+
+Private-worker registration and operational runner enrollment have separate receipts.
+If enrollment returns `authenticated_runner_not_found` while enrollment enforcement is
+enabled, give the control-plane operator the new worker ID, public key and measured
+worker image for admission. Preserve the host's private key and tenant enforcement.
