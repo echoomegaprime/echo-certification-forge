@@ -636,3 +636,149 @@ def test_service_ingests_signed_reports_and_projects_tenant_truth(store, manifes
         "operations.quarantine",
         "operations.quarantine.release",
     }
+
+
+@pytest.fixture
+def first_runner(store, manifest):
+    """An enforced tenant with one enrolled runner and a new private worker."""
+    subscribers = SubscriberGovernance(
+        store.db_path,
+        SubscriberPolicy.load(
+            Path(__file__).parents[1] / "policies" / "subscriber-governance.v1.json"
+        ),
+        b"operational-telemetry-test-pepper-32-bytes-minimum",
+    )
+    tenant = "tenant-alpha"
+    account = subscribers.provision_organization(
+        organization_id=tenant,
+        owner_user_id="owner-operations",
+        slug="operations",
+        display_name="Operations",
+        owner_email="operations@example.test",
+        owner_display_name="Operations Owner",
+        plan_code="enterprise",
+        status=OrganizationStatus.ACTIVE,
+    )
+    authority = ControlPlaneTransportAuthority.generate()
+    original, trusted = _heartbeat_report(authority=authority)
+    registry = OperationalTelemetryRegistry(store.db_path)
+    registry.ingest_worker_heartbeat(original, trusted)
+    registry.enroll_runner(tenant, runner_id=original.response.runner_id, actor="fixture")
+    context = ServiceContext(
+        store, manifest, TrustedPublicKeyRegistry.empty(),
+        subscribers=subscribers, transport_registry=trusted, operational_registry=registry,
+    )
+    headers = {"X-Tenant-ID": tenant, "Authorization": f"Bearer {account.bootstrap_api_key}"}
+    with TestClient(create_app(context), headers=headers) as client:
+        digest = sha256_bytes(b"worker-registration")
+        worker = client.post(
+            "/v1/subscriber/private-workers",
+            json={"display_name": "New independent worker", "attestation_sha256": digest},
+        )
+        assert worker.status_code == 201
+        worker_id = worker.json()["worker_id"]
+        runner = RunnerEphemeralIdentity.generate()
+
+        def heartbeat(**overrides):
+            defaults = dict(
+                authority=authority, runner=runner, runner_id=worker_id,
+                response_id="enrollment-proof",
+            )
+            report, _ = _heartbeat_report(**(defaults | overrides))
+            return report.model_dump(mode="json")
+
+        body = {
+            "runner_id": worker_id,
+            "initial_proof": {
+                "attestation_sha256": digest,
+                "runner_key_id": runner.key_id,
+                "worker_image_sha256": sha256_bytes(b"runner-image"),
+                "heartbeat": heartbeat(),
+            },
+        }
+        yield client, body, heartbeat, registry, subscribers
+
+
+_ENROLL = "/v1/subscriber/runner-enrollments"
+_BEAT = "/v1/internal/worker-heartbeats"
+
+
+def test_first_runner_enrollment_requires_second_distinct_live_report(first_runner):
+    client, body, heartbeat, registry, _ = first_runner
+    proof = body["initial_proof"]["heartbeat"]
+    assert client.post(_BEAT, json=proof).status_code == 403
+    assert client.post(_ENROLL, json={"runner_id": body["runner_id"]}).status_code == 404
+    result = client.post(_ENROLL, json=body)
+    assert result.status_code == 200
+    assert result.json()["status"] == "ACTIVE"
+    assert "credential" not in result.text
+    # Possession of a valid enrollment proof is not live capacity.
+    snapshot = registry.snapshot("tenant-alpha")["runner"]
+    assert snapshot["enrolled"] == 2
+    assert snapshot["fresh"] == 1
+    assert client.post(_ENROLL, json=body).status_code == 409
+    assert client.post(_BEAT, json=proof).status_code == 409
+    fresh = heartbeat(response_id="after-admission", sequence=2)
+    assert client.post(_BEAT, json=fresh).status_code == 200
+    assert registry.snapshot("tenant-alpha")["runner"]["fresh"] == 2
+    other = heartbeat(response_id="other-key", runner=RunnerEphemeralIdentity.generate())
+    assert client.post(_BEAT, json=other).status_code == 409
+    events = client.get("/v1/subscriber/audit?limit=30").json()
+    enrollments = [e for e in events if e["action"] == "operations.runner_enrollment.activate"]
+    assert len(enrollments) == 1
+    assert "signature_b64" not in str(enrollments)
+    revoked = client.post(
+        f"{_ENROLL}/{body['runner_id']}/revoke", json={"reason": "finished worker qualification"}
+    )
+    assert revoked.status_code == 200
+    body["initial_proof"]["heartbeat"] = heartbeat(response_id="after-revocation")
+    assert client.post(_ENROLL, json=body).status_code == 409
+    assert client.post(_BEAT, json=body["initial_proof"]["heartbeat"]).status_code == 403
+
+
+def test_first_runner_rejects_identity_and_lifetime_mismatches(first_runner):
+    client, body, heartbeat, registry, _ = first_runner
+    proof = body["initial_proof"]
+    other = ControlPlaneTransportAuthority.generate()
+    for change, expected in [
+        ({"runner_key_id": "ed25519:" + "0" * 32}, 409),
+        ({"worker_image_sha256": "0" * 64}, 409),
+        ({"attestation_sha256": "0" * 64}, 403),
+        ({"heartbeat": heartbeat(tenant_id="another-tenant")}, 403),
+        ({"heartbeat": heartbeat(runner_id="other")}, 403),
+        ({"heartbeat": heartbeat(authority=other)}, 401),
+        ({"heartbeat": heartbeat(now=utc_now() - timedelta(minutes=6))}, 409),
+        ({"heartbeat": heartbeat(now=utc_now() + timedelta(seconds=50))}, 409),
+        ({"heartbeat": heartbeat(response_id="heartbeat-response-1")}, 409),
+        ({"heartbeat": {}}, 422),
+    ]:
+        rejected = client.post(_ENROLL, json=body | {"initial_proof": proof | change})
+        assert rejected.status_code == expected, (change.keys(), rejected.status_code)
+    assert registry.snapshot("tenant-alpha")["runner"]["enrolled"] == 1
+    assert client.post(_ENROLL, json=body).status_code == 200
+
+
+def test_first_runner_audit_failure_rolls_back_proof_and_pin(first_runner, monkeypatch):
+    client, body, _, registry, subscribers = first_runner
+    original = subscribers._append_audit
+
+    def fail_activation(*args, **kwargs):
+        if kwargs.get("action") == "operations.runner_enrollment.activate":
+            raise RuntimeError("simulated audit failure")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subscribers, "_append_audit", fail_activation)
+        failed = client.post(_ENROLL, json=body)
+        assert failed.status_code == 500
+        assert failed.json() == {"detail": "internal_server_error"}
+    assert registry.snapshot("tenant-alpha")["runner"]["enrolled"] == 1
+    assert client.post(_ENROLL, json=body).status_code == 200
+
+
+def test_revoked_private_worker_cannot_use_first_runner_proof(first_runner):
+    client, body, _, registry, _ = first_runner
+    result = client.delete(f"/v1/subscriber/private-workers/{body['runner_id']}")
+    assert result.status_code == 204
+    assert client.post(_ENROLL, json=body).status_code == 403
+    assert registry.snapshot("tenant-alpha")["runner"]["enrolled"] == 1
