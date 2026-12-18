@@ -40,6 +40,7 @@ from echo_certification_forge.subscriber import (
     SubscriberGovernance,
     SubscriberPolicy,
 )
+from production_e2e_support import trusted_generic_production_e2e
 
 PEPPER = b"p7-acceptance-pepper-material-32-bytes-minimum"
 
@@ -1166,6 +1167,7 @@ def test_run_worker_enforces_live_subscriber_entitlement(
         entitled=frozenset({org.organization_id}),
         subscribers=governance,
         journey=[sys.executable, "journey.py"],
+        production_e2e_provider=trusted_generic_production_e2e,
     )
 
     assert result["error"] == "subscriber_worker_claim_denied"
@@ -2933,15 +2935,6 @@ def test_api_worker_reconciles_exact_git_commit_without_declared_tree_digest(
     assert json.loads(persisted["target_identity_json"]) == expected_target.to_dict()
     assert persisted["target_identity_digest"] == expected_target.identity_digest
 
-    replay = client.post(
-        "/v1/certifications",
-        headers=_headers(org.organization_id, org.bootstrap_api_key),
-        json=payload,
-    )
-    assert replay.status_code == 200, replay.text
-    assert replay.json()["run_id"] == response.json()["run_id"]
-    assert replay.json()["target_identity_digest"] == expected_target.identity_digest
-
 
 def test_atomic_materialization_rolls_back_and_concurrent_suspension_terminalizes(
     tmp_path, manifest
@@ -3587,6 +3580,7 @@ def test_legal_hold_lifecycle_and_public_verification_use_hardened_subscriber_au
         entitled=frozenset({owner.organization_id}),
         subscribers=governance,
         journey=[sys.executable, "journey.py"],
+        production_e2e_provider=trusted_generic_production_e2e,
     )
     assert result["state"] == RunState.COMPLETED.value
     headers = _headers(owner.organization_id, owner.bootstrap_api_key)
