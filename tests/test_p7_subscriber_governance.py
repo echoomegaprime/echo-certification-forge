@@ -3447,6 +3447,89 @@ def test_subscriber_telemetry_is_bounded_tenant_scoped_and_truthful(
     assert isolated.json()["queue"]["total"] == 0
 
 
+@pytest.mark.parametrize("pin_artifact", [False, True], ids=["commit", "commit-and-tree"])
+def test_subscriber_rerun_reconciles_original_git_declaration(
+    tmp_path, manifest, monkeypatch, pin_artifact
+):
+    store, governance, client = _stack(tmp_path, manifest)
+    org = _provision(governance, "rerun-git", plan_code="professional")
+    tenant = org.organization_id
+    headers = _headers(tenant, org.bootstrap_api_key)
+    project = _project(client, tenant, org.bootstrap_api_key)
+    assert project.status_code == 201
+    source = tmp_path / "git-source"
+    source.mkdir()
+    (source / "journey.py").write_text("print('synthetic rerun')\n", encoding="utf-8")
+    commit = "a" * 40
+    url = "https://github.com/echo/example.git"
+    reference = f"{url}@{commit}"
+    artifact = _digest("synthetic-git-tree")
+    declared = declared_target_identity_digest(
+        tenant, "git", artifact if pin_artifact else None, commit, reference
+    )
+    environment = _worker_environment()
+    payload = {
+        "tenant_id": tenant,
+        "project_id": project.json()["project_id"],
+        "target": {
+            "target_type": "git",
+            "reference": reference,
+            "url": url,
+            "ref": commit,
+            "source_commit": commit,
+            "identity_digest": declared,
+        },
+        "environment": {
+            "identity_digest": environment.identity_digest,
+            "runner_image_digest": "sha256:" + environment.runner_image_sha256,
+        },
+        "journey": [sys.executable, "journey.py"],
+        "policy_version": manifest.manifest_id,
+        "idempotency_key": "source-commit-rerun-01",
+    }
+    if pin_artifact:
+        payload["target"]["artifact_sha256"] = artifact
+    submitted = client.post("/v1/certifications", headers=headers, json=payload)
+    assert submitted.status_code == 201
+    source_id = submitted.json()["run_id"]
+    spec = SubmitRequest.model_validate(payload).target.worker_spec()
+    monkeypatch.setattr(
+        "echo_certification_forge.run_worker.acquire_target",
+        lambda _spec, _dest: AcquiredTarget(source, "git", reference, artifact, commit),
+    )
+
+    def execute(run_id):
+        return run(
+            run_id, tenant, spec, store=store, manifest=manifest,
+            signer=Ed25519VerdictSigner.generate(), subscribers=governance,
+            journey=payload["journey"],
+        )
+
+    assert execute(source_id)["state"] == RunState.COMPLETED.value
+    parent = store.get_run(source_id, tenant)
+    assert parent["target_identity_digest"] != declared
+    route = f"/v1/subscriber/certifications/{source_id}/rerun"
+    request = {"idempotency_key": "rerun-commit-01"}
+    child = client.post(route, headers=headers, json=request)
+    assert child.status_code == 201
+    child_id = child.json()["run_id"]
+    assert child.json()["source_run_id"] == source_id
+    assert child.json()["release_verdict"] == "NOT_READY"
+    replay = client.post(route, headers=headers, json=request)
+    assert replay.status_code == 200
+    assert replay.json()["run_id"] == child_id
+    queued = store.get_run(child_id, tenant)
+    result = execute(child_id)
+    assert result.get("error") is None, (result.get("error"), result.get("detail"))
+    assert result["state"] == RunState.COMPLETED.value
+    assert queued["target_identity_digest"] == declared
+    assert json.loads(queued["target_identity_json"])["declared_identity_digest"] == declared
+    completed = store.get_run(child_id, tenant)
+    assert completed["target_identity_digest"] == parent["target_identity_digest"]
+    assert completed["source_run_id"] == source_id
+    assert store.get_run(source_id, tenant) == parent
+
+
 def test_subscriber_rerun_creates_immutable_lineage_without_mutating_source(
     tmp_path, manifest
 ):
