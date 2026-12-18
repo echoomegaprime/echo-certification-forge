@@ -34,7 +34,12 @@ from .intake import (
     project_run,
     submit,
 )
-from .models import RunState, SignedVerdictEnvelope, VerdictLifecycleEvent
+from .models import (
+    RunState,
+    SignedVerdictEnvelope,
+    VerdictLifecycleEvent,
+    declared_target_identity_digest,
+)
 from .openapi_auth import install_openapi_auth
 from .policy import RuleManifest
 from .product_readiness import verify_product_readiness
@@ -886,12 +891,27 @@ def create_app(context: ServiceContext) -> FastAPI:
             runner_image_digest = environment.get("runner_image_digest")
             if runner_image_digest is None and environment.get("runner_image_sha256"):
                 runner_image_digest = "sha256:" + str(environment["runner_image_sha256"])
+            target_spec, journey = context.subscribers.rerun_dispatch_template(
+                principal, run_id
+            )
+            # Reconciliation replaces the parent's declaration with its acquired
+            # identity. Rebuild only the commitment the child will materialize,
+            # using the original dispatch pins, never the acquired tree hash.
+            target_digest = source["target_identity_digest"]
+            artifact = target_spec.get("artifact_sha256")
+            commit = target_spec.get("source_commit")
+            if "declared_identity_digest" not in target and (
+                artifact is not None or (target_type == "git" and commit is not None)
+            ):
+                target_digest = declared_target_identity_digest(
+                    principal.organization_id, target_type, artifact, commit, target_reference
+                )
             rerun_request = SubmitRequest(
                 tenant_id=principal.organization_id,
                 project_id=str(project_id),
                 target=SubmitTarget(
                     target_type=target_type,
-                    identity_digest=source["target_identity_digest"],
+                    identity_digest=target_digest,
                     reference=target_reference,
                 ),
                 environment=SubmitEnvironment(
@@ -900,9 +920,6 @@ def create_app(context: ServiceContext) -> FastAPI:
                 ),
                 policy_version=context.manifest.manifest_id,
                 idempotency_key=internal_key,
-            )
-            target_spec, journey = context.subscribers.rerun_dispatch_template(
-                principal, run_id
             )
             request_digest = sha256_json(
                 {
