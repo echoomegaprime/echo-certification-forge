@@ -1763,6 +1763,14 @@ def create_app(context: ServiceContext) -> FastAPI:
             "operations.runner_enrollment.activate",
         )
         try:
+            if request.initial_proof is not None:
+                return context.operational_registry.enroll_first_runner(
+                    actor,
+                    subscribers=context.subscribers,
+                    trusted=context.transport_registry,
+                    runner_id=request.runner_id,
+                    proof=request.initial_proof,
+                )
             result = context.operational_registry.enroll_runner(
                 actor.organization_id,
                 runner_id=request.runner_id,
