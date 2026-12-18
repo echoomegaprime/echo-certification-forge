@@ -2724,6 +2724,53 @@ class SubscriberGovernance:
             for row in rows
         ]
 
+
+    @contextmanager
+    def first_runner_admission(
+        self,
+        principal: SubscriberPrincipal,
+        *,
+        worker_id: str,
+        attestation_sha256: str,
+        runner_key_id: str,
+        worker_image_sha256: str,
+    ) -> Iterator[sqlite3.Connection]:
+        """Lock the active registration, authorization, enrollment and audit together."""
+        with self._connection(immediate=True) as connection:
+            self._require_with_connection(
+                connection, principal, Permission.PRIVATE_WORKER_MANAGE
+            )
+            tenant = principal.organization_id
+            plan, _ = self._plan_for_org(connection, tenant)
+            if not plan.private_workers:
+                raise SubscriberError(403, "private_workers_not_entitled")
+            worker = connection.execute(
+                """
+                SELECT 1 FROM subscriber_private_workers
+                WHERE organization_id=? AND worker_id=? AND status='ACTIVE'
+                    AND attestation_sha256=?
+                """,
+                (tenant, worker_id, attestation_sha256),
+            ).fetchone()
+            if worker is None:
+                raise SubscriberError(403, "active_worker_attestation_required")
+            yield connection
+            self._append_audit(
+                connection,
+                organization_id=tenant,
+                actor_ref=principal.user_id,
+                action="operations.runner_enrollment.activate",
+                resource_type="runner",
+                resource_id=worker_id,
+                outcome="allowed",
+                details={
+                    "initial_proof": True,
+                    "attestation_sha256": attestation_sha256,
+                    "runner_key_id": runner_key_id,
+                    "worker_image_sha256": worker_image_sha256,
+                    "enrollment_enforced": True,
+                },
+            )
     def register_private_worker(
         self,
         principal: SubscriberPrincipal,
