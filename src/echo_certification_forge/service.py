@@ -40,6 +40,7 @@ from .policy import RuleManifest
 from .product_readiness import verify_product_readiness
 from .release_hooks import WebhookSecretRegistry
 from .operational_telemetry import (
+    FirstRunnerProof,
     OperationalTelemetryError,
     OperationalTelemetryRegistry,
     SignedOperationalReport,
@@ -223,6 +224,7 @@ class OperationalKeyRotationStartRequest(BaseModel):
 
 
 class RunnerEnrollmentRequest(BaseModel):
+    initial_proof: FirstRunnerProof | None = None
     model_config = ConfigDict(extra="forbid")
     command: str | None = Field(default=None, min_length=1, max_length=64)
     runner_id: str = Field(min_length=1, max_length=128)
