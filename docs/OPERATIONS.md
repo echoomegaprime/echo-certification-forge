@@ -66,6 +66,18 @@ The Echo GitHub Autonomy production collector must use profile
 `echo-github-autonomy-remote-mcp-v2` and exactly the three governed accounts.
 Profile v1 and evidence containing the retired `Bmcbob76` identity fail closed.
 
+## Secret scan
+
+Run a redacted full-history scan before promoting a SHA:
+
+```powershell
+python scripts/full_history_secret_scan.py
+```
+
+The report is `artifacts/full_history_secret_scan.json`. It never stores secret
+material. Blocking detectors are private-key blocks, GitHub tokens, and AWS
+access keys. Hosted CI is not a substitute for this local gate.
+
 ## Incident triage
 
 Capture the run ID, target SHA, environment digest, policy version, service health, dispatcher state,
