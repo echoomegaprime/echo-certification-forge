@@ -877,8 +877,8 @@ class SubscriberGovernance:
         # for storing lookup digests of bearer tokens. A slow password KDF
         # (bcrypt/argon2) would be wrong for this use. Evidence and discussion:
         # PR #87 (Lyra, 2026-12-26).
-        return hmac.new(  # codeql[py/weak-sensitive-data-hashing]
-            self._token_pepper, token.encode("utf-8"), hashlib.sha256
+        return hmac.new(
+            self._token_pepper, token.encode("utf-8"), hashlib.sha256  # codeql[py/weak-sensitive-data-hashing]
         ).hexdigest()
 
     def _append_audit(
