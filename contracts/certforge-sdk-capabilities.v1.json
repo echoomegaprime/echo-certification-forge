@@ -468,6 +468,189 @@
             "minLength": 1,
             "type": "string"
           },
+          "initial_proof": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attestation_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "heartbeat": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "credential": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "claims": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "control_plane_key_id": {
+                                "type": "string"
+                              },
+                              "credential_id": {
+                                "type": "string"
+                              },
+                              "expires_at": {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              "issued_at": {
+                                "format": "date-time",
+                                "type": "string"
+                              },
+                              "run_id": {
+                                "type": "string"
+                              },
+                              "runner_id": {
+                                "type": "string"
+                              },
+                              "runner_key_id": {
+                                "type": "string"
+                              },
+                              "runner_public_key_pem": {
+                                "type": "string"
+                              },
+                              "schema_version": {
+                                "const": "1.0.0",
+                                "type": "string"
+                              },
+                              "scopes": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "tenant_id": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "credential_id",
+                              "run_id",
+                              "tenant_id",
+                              "runner_id",
+                              "runner_public_key_pem",
+                              "runner_key_id",
+                              "scopes",
+                              "issued_at",
+                              "expires_at",
+                              "control_plane_key_id"
+                            ],
+                            "type": "object"
+                          },
+                          "key_id": {
+                            "type": "string"
+                          },
+                          "signature_b64": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "claims",
+                          "signature_b64",
+                          "key_id"
+                        ],
+                        "type": "object"
+                      },
+                      "response": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "body": {
+                            "additionalProperties": true,
+                            "type": "object"
+                          },
+                          "body_sha256": {
+                            "type": "string"
+                          },
+                          "issued_at": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "request_id": {
+                            "type": "string"
+                          },
+                          "response_id": {
+                            "type": "string"
+                          },
+                          "run_id": {
+                            "type": "string"
+                          },
+                          "runner_id": {
+                            "type": "string"
+                          },
+                          "runner_key_id": {
+                            "type": "string"
+                          },
+                          "schema_version": {
+                            "const": "1.0.0",
+                            "type": "string"
+                          },
+                          "sequence": {
+                            "minimum": 1.0,
+                            "type": "integer"
+                          },
+                          "signature_b64": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "ACCEPTED",
+                              "REJECTED",
+                              "COMPLETED"
+                            ],
+                            "type": "string"
+                          },
+                          "tenant_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "response_id",
+                          "request_id",
+                          "run_id",
+                          "tenant_id",
+                          "runner_id",
+                          "sequence",
+                          "issued_at",
+                          "status",
+                          "body",
+                          "body_sha256",
+                          "runner_key_id",
+                          "signature_b64"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "credential",
+                      "response"
+                    ],
+                    "type": "object"
+                  },
+                  "runner_key_id": {
+                    "pattern": "^ed25519:[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "worker_image_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "attestation_sha256",
+                  "runner_key_id",
+                  "worker_image_sha256",
+                  "heartbeat"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "runner_id": {
             "maxLength": 128,
             "minLength": 1,
@@ -1306,16 +1489,8 @@
         "additionalProperties": false,
         "properties": {
           "command": {
-            "description": "Uniform SDK command field (not forwarded to upstream; auth via static_headers).",
             "maxLength": 64,
             "minLength": 1,
-            "type": "string"
-          },
-          "project_id": {
-            "description": "Tenant certification project id to archive (path token {project_id}).",
-            "maxLength": 128,
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
             "type": "string"
           },
           "options": {
@@ -1335,6 +1510,13 @@
               }
             },
             "type": "object"
+          },
+          "project_id": {
+            "description": "Tenant certification project id to archive (path token {project_id}).",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
           }
         },
         "required": [
@@ -1350,8 +1532,8 @@
             "type": "null"
           },
           {
-            "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "type": "object"
           }
         ]
       }
