@@ -48,6 +48,23 @@ def test_every_certforge_capability_has_command_and_output_schema() -> None:
         assert "type" in output_schema or "anyOf" in output_schema, capability
 
 
+def test_archive_contract_keeps_the_registered_dual_shape() -> None:
+    """Deploying the generated SQL must not narrow what the registered archive call accepts."""
+    archive = json.loads(CONTRACT.read_text(encoding="utf-8"))["capabilities"][
+        "echo.certforge.projects.archive"
+    ]
+    registration = (ROOT / "scripts" / "register_certforge_caps.sql").read_text(encoding="utf-8")
+    repair = registration[registration.index("-- dual-shape + projections for projects.archive") :]
+    registered_input, registered_output = (
+        json.loads(re.search(rf"{column} = '(.+?)'::jsonb", repair).group(1))
+        for column in ("input_schema_json", "output_schema_json")
+    )
+    # The uniform command field carries no description in the generated contract.
+    registered_input["properties"]["command"].pop("description")
+    assert archive["input_schema"] == registered_input
+    assert archive["output_schema"] == registered_output
+
+
 def test_github_app_publish_alias_is_exactly_schema_compatible() -> None:
     contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
     capabilities = contract["capabilities"]
