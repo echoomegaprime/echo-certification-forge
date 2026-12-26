@@ -140,6 +140,42 @@ def _manual_capabilities() -> dict[str, dict[str, Any]]:
     }
 
 
+def _archive_dual_shape() -> dict[str, Any]:
+    """Shapes served by projects.archive that its DELETE route's OpenAPI cannot express.
+
+    The registry row (register_certforge_caps.sql, fix-cap 25412 / 39521) also accepts the
+    fleet envelope ``{command, options: {project_id}}`` and may return an object. The deploy
+    applies the generated SQL after that row, so leaving this out would narrow the live call.
+    """
+    project_id = {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+    }
+    return {
+        "input_schema": _object_schema(
+            {
+                "command": COMMAND_SCHEMA,
+                "project_id": {
+                    **project_id,
+                    "description": "Tenant certification project id to archive (path token {project_id}).",
+                },
+                "options": {
+                    "type": "object",
+                    "description": "Dual-shape mirror for fleet envelope / option_projections.",
+                    "additionalProperties": True,
+                    "properties": {"command": COMMAND_SCHEMA, "project_id": project_id},
+                },
+            },
+            ["command", "project_id"],
+        ),
+        "output_schema": {
+            "anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": True}]
+        },
+    }
+
+
 def _resolve(schema: Any, components: dict[str, Any]) -> Any:
     if isinstance(schema, list):
         return [_resolve(value, components) for value in schema]
@@ -226,6 +262,7 @@ def build_contract() -> dict[str, Any]:
         "input_schema": publish["input_schema"],
         "output_schema": publish["output_schema"],
     }
+    capabilities["echo.certforge.projects.archive"].update(_archive_dual_shape())
     capabilities.update(_manual_capabilities())
     return {
         "schema_version": "1.0.0",

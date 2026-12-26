@@ -1306,16 +1306,8 @@
         "additionalProperties": false,
         "properties": {
           "command": {
-            "description": "Uniform SDK command field (not forwarded to upstream; auth via static_headers).",
             "maxLength": 64,
             "minLength": 1,
-            "type": "string"
-          },
-          "project_id": {
-            "description": "Tenant certification project id to archive (path token {project_id}).",
-            "maxLength": 128,
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
             "type": "string"
           },
           "options": {
@@ -1335,6 +1327,13 @@
               }
             },
             "type": "object"
+          },
+          "project_id": {
+            "description": "Tenant certification project id to archive (path token {project_id}).",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+            "type": "string"
           }
         },
         "required": [
@@ -1350,8 +1349,8 @@
             "type": "null"
           },
           {
-            "type": "object",
-            "additionalProperties": true
+            "additionalProperties": true,
+            "type": "object"
           }
         ]
       }
