@@ -266,13 +266,18 @@ class SubscriberGovernance:
         return value.astimezone(UTC)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = FULL")
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+        # Retries transient disk I/O / lock errors (incident #9676 unit_flapping).
+        from .sqlite_io import connect_sqlite
+
+        return connect_sqlite(
+            self.db_path,
+            timeout=10,
+            wal=True,
+            synchronous="FULL",
+            busy_timeout_ms=10000,
+            foreign_keys=True,
+            label="subscriber_sqlite_connect",
+        )
 
     @contextmanager
     def _connection(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -864,7 +869,18 @@ class SubscriberGovernance:
         return f"{prefix}_{secrets.token_hex(12)}"
 
     def _token_digest(self, token: str) -> str:
-        return hmac.new(self._token_pepper, token.encode("utf-8"), hashlib.sha256).hexdigest()
+        # CodeQL py/weak-sensitive-data-hashing: false positive here. This is
+        # NOT password hashing and no password is stored anywhere in this
+        # module. `token` is a high-entropy random API token (minted with
+        # secrets.token_hex), and the digest is HMAC-SHA256 keyed with the
+        # server-side pepper `self._token_pepper` -- the standard construction
+        # for storing lookup digests of bearer tokens. A slow password KDF
+        # (bcrypt/argon2) would be wrong for this use. Evidence and discussion:
+        # PR #87 (Lyra, 2026-12-26).
+        return hmac.new(
+            # codeql[py/weak-sensitive-data-hashing]
+            self._token_pepper, token.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def _append_audit(
         self,
@@ -3246,22 +3262,19 @@ class SubscriberGovernance:
             if existing is not None:
                 if existing["request_digest"] != request_digest:
                     raise SubscriberError(409, "idempotency_conflict")
-                # The reservation's target digest is intentionally reconciled from
-                # the caller's declared commitment to the acquired artifact digest
-                # at the execution boundary.  An exact idempotent replay is still
-                # bound by request_digest plus the persisted dispatch/submit JSON,
-                # so compare only the binding fields that remain immutable here.
                 expected_binding = (
                     project_id,
                     policy_version,
                     target_type,
                     target_reference,
+                    target_identity_digest,
                 )
                 actual_binding = (
                     existing["project_id"],
                     existing["policy_version"],
                     existing["target_type"],
                     existing["target_reference"],
+                    existing["target_identity_digest"],
                 )
                 if all(item is not None for item in expected_binding) and actual_binding != expected_binding:
                     raise SubscriberError(409, "run_reservation_binding_conflict")
@@ -3277,15 +3290,6 @@ class SubscriberGovernance:
                 )
                 if dispatch_target_json is not None and actual_dispatch != expected_dispatch:
                     raise SubscriberError(409, "run_dispatch_binding_conflict")
-                if (
-                    target_identity_digest is not None
-                    and existing["target_identity_digest"] != target_identity_digest
-                    and (
-                        existing["state"] != "RELEASED"
-                        or dispatch_target_json is None
-                    )
-                ):
-                    raise SubscriberError(409, "run_reservation_binding_conflict")
                 return RunReservation(
                     principal.organization_id,
                     idempotency_key,
@@ -3557,7 +3561,7 @@ class SubscriberGovernance:
             if row is None:
                 raise SubscriberError(409, "run_reservation_binding_missing")
             terminal_replay = bool(
-                row["state"] in {"BOUND", "RELEASED"}
+                row["state"] == "RELEASED"
                 and row["run_id"] == run_id
                 and existing_run is not None
                 and existing_run["state"] in _TERMINAL_RUN_STATES
@@ -3599,29 +3603,16 @@ class SubscriberGovernance:
                     reservation.policy_version,
                     target_type,
                     target_reference,
+                    target_identity_digest,
                 )
                 actual_binding = (
                     row["project_id"],
                     row["policy_version"],
                     row["target_type"],
                     row["target_reference"],
+                    row["target_identity_digest"],
                 )
                 if actual_binding != expected_binding:
-                    raise SubscriberError(409, "run_reservation_binding_conflict")
-                if terminal_replay:
-                    # A completed run holds the acquired artifact digest, while the
-                    # replay repeats the original declared commitment.  The exact
-                    # request and deterministic run ID were already checked above;
-                    # require the reconciled reservation to remain bound to that run.
-                    if (
-                        existing_run is None
-                        or row["target_identity_digest"]
-                        != existing_run["target_identity_digest"]
-                    ):
-                        raise SubscriberError(
-                            409, "run_reservation_binding_conflict"
-                        )
-                elif row["target_identity_digest"] != target_identity_digest:
                     raise SubscriberError(409, "run_reservation_binding_conflict")
                 if existing_run is None:
                     rerun_sequence: int | None = None
@@ -3678,18 +3669,13 @@ class SubscriberGovernance:
                         (run_id,),
                     ).fetchone()
                     created = True
-                expected_run_target_digest = (
-                    existing_run["target_identity_digest"]
-                    if terminal_replay
-                    else target_identity_digest
-                )
                 expected_run = (
                     reservation.organization_id,
                     reservation.project_id,
                     reservation.policy_version,
                     target_type,
                     target_reference,
-                    expected_run_target_digest,
+                    target_identity_digest,
                     environment_identity_digest,
                     manifest_id,
                     manifest_digest,
@@ -3724,7 +3710,11 @@ class SubscriberGovernance:
                         now,
                     )
                 elif existing_run["state"] != "QUEUED":
-                    if not terminal_replay:
+                    if not (
+                        row["state"] == "BOUND"
+                        and row["run_id"] == run_id
+                        and existing_run["state"] in _TERMINAL_RUN_STATES
+                    ):
                         raise SubscriberError(409, "run_materialization_state_conflict")
                 idempotency = connection.execute(
                     """
@@ -4569,6 +4559,78 @@ class SubscriberGovernance:
             subscription_version=int(subscription["version"]),
         )
 
+    def _run_holds_verified_reconciliation(
+        self,
+        connection: sqlite3.Connection,
+        organization_id: str,
+        run_id: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """True when the run's stored identity is the acquired form of the declared target.
+
+        Applies the same rules as reconcile_worker_target_identity, using only what the
+        dispatch committed to: nothing supplied by the caller is trusted.
+        """
+        row = connection.execute(
+            """
+            SELECT x.target_identity_json, x.target_identity_digest, d.target_json
+            FROM runs x
+            JOIN subscriber_run_dispatches d
+              ON d.run_id = x.run_id AND d.organization_id = x.tenant_id
+            WHERE x.tenant_id = ? AND x.run_id = ?
+            """,
+            (organization_id, run_id),
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            target_data = json.loads(str(row["target_identity_json"]))
+            spec = json.loads(str(row["target_json"]))
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(target_data, dict) or not isinstance(spec, dict):
+            return False
+        if "declared_identity_digest" in target_data:
+            return False  # still the declared form: nothing was reconciled
+        if (
+            sha256_json(target_data) != str(row["target_identity_digest"])
+            or canonical_json(target_data) != str(row["target_identity_json"])
+        ):
+            return False
+        declared_artifact = spec.get("artifact_sha256")
+        declared_commit = spec.get("source_commit")
+        declared_type = spec.get("type")
+        try:
+            declared_digest = declared_target_identity_digest(
+                organization_id,
+                str(declared_type),
+                declared_artifact,
+                declared_commit,
+                str(binding["target_reference"]),
+            )
+        except (TypeError, ValueError):
+            return False
+        if declared_digest != binding["target_identity_digest"]:
+            return False
+        exact_git_commitment = (
+            declared_type == "git"
+            and declared_artifact is None
+            and is_exact_git_commit(declared_commit)
+        )
+        common_identity_matches = (
+            target_data.get("tenant_id") == organization_id
+            and target_data.get("target_type") == declared_type
+            and target_data.get("canonical_ref") == binding["target_reference"]
+            and target_data.get("source_commit") == declared_commit
+        )
+        artifact_matches = (
+            exact_git_commitment and isinstance(target_data.get("artifact_sha256"), str)
+        ) or (
+            declared_artifact is not None
+            and target_data.get("artifact_sha256") == declared_artifact
+        )
+        return bool(common_identity_matches and artifact_matches)
+
     def claim_worker_run(
         self,
         *,
@@ -4643,6 +4705,56 @@ class SubscriberGovernance:
                 binding["run_state"],
                 binding["project_status"],
             )
+            if (
+                actual != expected
+                and actual[:6] + actual[7:] == expected[:6] + expected[7:]
+                and self._run_holds_verified_reconciliation(
+                    connection, organization_id, run_id, binding
+                )
+            ):
+                # An earlier attempt acquired the target and rewrote the run's identity,
+                # then lost its claim before the reservation was updated (lease lapsed
+                # during acquisition). The run was requeued with the acquired digest while
+                # the reservation kept the declared one, and every retry was refused here:
+                # 12 production runs stuck this way between 2026-10-09 and 2026-12-02.
+                # The stored identity is accepted only after it is re-verified against the
+                # dispatch commitment. The reservation is moved to the acquired digest here,
+                # in the claim transaction: the run no longer carries its declared form, so
+                # the worker will not run its own reconciliation step again.
+                self._append_audit(
+                    connection,
+                    organization_id=organization_id,
+                    actor_ref="certforge.run-worker",
+                    action="certification.worker_claim_prior_reconciliation_accepted",
+                    resource_type="certification",
+                    resource_id=run_id,
+                    outcome="allowed",
+                    details={
+                        "declared_digest": binding["target_identity_digest"],
+                        "run_target_identity_digest": binding["run_target_identity_digest"],
+                    },
+                )
+                cursor = connection.execute(
+                    """
+                    UPDATE subscriber_run_reservations
+                    SET target_identity_digest = ?, updated_at = ?
+                    WHERE organization_id = ? AND run_id = ? AND idempotency_key = ?
+                      AND state = 'BOUND' AND target_identity_digest = ?
+                    """,
+                    (
+                        binding["run_target_identity_digest"],
+                        now,
+                        organization_id,
+                        run_id,
+                        binding["idempotency_key"],
+                        binding["target_identity_digest"],
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise SubscriberError(409, "worker_target_reconciliation_conflict")
+                binding = dict(binding)
+                binding["target_identity_digest"] = binding["run_target_identity_digest"]
+                actual = expected
             if actual != expected:
                 raise SubscriberError(409, "worker_run_binding_conflict")
             if binding["policy_version"] != policy_version:
