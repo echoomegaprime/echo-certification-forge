@@ -40,6 +40,7 @@ from .policy import RuleManifest
 from .product_readiness import verify_product_readiness
 from .release_hooks import WebhookSecretRegistry
 from .operational_telemetry import (
+    FirstRunnerProof,
     OperationalTelemetryError,
     OperationalTelemetryRegistry,
     SignedOperationalReport,
@@ -223,6 +224,7 @@ class OperationalKeyRotationStartRequest(BaseModel):
 
 
 class RunnerEnrollmentRequest(BaseModel):
+    initial_proof: FirstRunnerProof | None = None
     model_config = ConfigDict(extra="forbid")
     command: str | None = Field(default=None, min_length=1, max_length=64)
     runner_id: str = Field(min_length=1, max_length=128)
@@ -1763,6 +1765,14 @@ def create_app(context: ServiceContext) -> FastAPI:
             "operations.runner_enrollment.activate",
         )
         try:
+            if request.initial_proof is not None:
+                return context.operational_registry.enroll_first_runner(
+                    actor,
+                    subscribers=context.subscribers,
+                    trusted=context.transport_registry,
+                    runner_id=request.runner_id,
+                    proof=request.initial_proof,
+                )
             result = context.operational_registry.enroll_runner(
                 actor.organization_id,
                 runner_id=request.runner_id,

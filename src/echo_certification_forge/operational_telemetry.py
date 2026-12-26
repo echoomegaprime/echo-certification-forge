@@ -25,6 +25,7 @@ from .runner import (
     TrustedTransportRegistry,
     verify_runner_response,
 )
+from .subscriber import SubscriberGovernance, SubscriberPrincipal
 from .windows_package import WindowsPackageResultBody
 
 
@@ -42,6 +43,16 @@ class SignedOperationalReport(BaseModel):
 
     credential: SignedRunCredential
     response: RunnerResponse
+
+
+class FirstRunnerProof(BaseModel):
+    """Administrator-selected pins and a separately issued, signed heartbeat."""
+
+    model_config = ConfigDict(extra="forbid")
+    attestation_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    runner_key_id: str = Field(pattern=r"^ed25519:[0-9a-f]{32}$")
+    worker_image_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    heartbeat: SignedOperationalReport
 
 
 class WorkerHeartbeatBody(BaseModel):
@@ -547,6 +558,90 @@ class OperationalTelemetryRegistry:
             trusted.remove(old_key_id)
             trusted.remove(new_key_id)
 
+    def enroll_first_runner(
+        self,
+        principal: SubscriberPrincipal,
+        *,
+        subscribers: SubscriberGovernance,
+        trusted: TrustedTransportRegistry,
+        runner_id: str,
+        proof: FirstRunnerProof,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Commission a new private worker without granting capacity from its proof."""
+        tenant = principal.organization_id
+        if subscribers.db_path.resolve() != self.database_path.resolve():
+            raise OperationalTelemetryError("runner_registry_store_mismatch", 409)
+        report = proof.heartbeat
+        response = report.response
+        if (response.tenant_id, response.runner_id) != (tenant, runner_id):
+            raise OperationalTelemetryError("runner_enrollment_subject_mismatch", 403)
+        claims = self._authenticate(
+            report, trusted, required_scope=RunnerCommand.HEARTBEAT, now=now or utc_now()
+        )
+        body = self._heartbeat_body(report)
+        if (proof.runner_key_id, proof.worker_image_sha256) != (
+            claims.runner_key_id, body.worker_image_sha256
+        ):
+            raise OperationalTelemetryError("runner_enrollment_identity_mismatch", 409)
+        if body.health != "HEALTHY":
+            raise OperationalTelemetryError("runner_enrollment_unhealthy", 409)
+        with subscribers.first_runner_admission(
+            principal,
+            worker_id=runner_id,
+            attestation_sha256=proof.attestation_sha256,
+            runner_key_id=claims.runner_key_id,
+            worker_image_sha256=body.worker_image_sha256,
+        ) as connection:
+            current = now or utc_now()
+            if not (
+                current - timedelta(minutes=5) <= response.issued_at <= current
+                and current < claims.expires_at
+            ):
+                raise OperationalTelemetryError("runner_enrollment_proof_not_current", 409)
+            enforced = connection.execute(
+                "SELECT 1 FROM operational_enrollment_policy WHERE tenant_id=? AND enforced=1",
+                (tenant,),
+            ).fetchone()
+            if enforced is None:
+                raise OperationalTelemetryError("runner_enrollment_policy_required", 409)
+            existing = connection.execute(
+                """
+                SELECT 1 FROM operational_runner_enrollments WHERE tenant_id=? AND runner_id=?
+                UNION ALL
+                SELECT 1 FROM authenticated_worker_heartbeats WHERE tenant_id=? AND runner_id=?
+                UNION ALL
+                SELECT 1 FROM operational_quarantines WHERE tenant_id=? AND subject_type='runner'
+                    AND subject_id=? AND released_at IS NULL
+                """,
+                (tenant, runner_id) * 3,
+            ).fetchone()
+            if existing is not None:
+                raise OperationalTelemetryError("runner_ineligible_for_first_enrollment", 409)
+            timestamp = to_utc_iso(current)
+            if not self._reserve_report(
+                connection, report, report_kind="runner_enrollment", received_at=timestamp
+            ):
+                raise OperationalTelemetryError("runner_enrollment_proof_replayed", 409)
+            connection.execute(
+                """
+                INSERT INTO operational_runner_enrollments(
+                    tenant_id, runner_id, status, runner_key_id, worker_image_sha256,
+                    enrolled_by, enrolled_at
+                ) VALUES (?, ?, 'ACTIVE', ?, ?, ?, ?)
+                """,
+                (tenant, runner_id, claims.runner_key_id, body.worker_image_sha256,
+                 f"api_key:{principal.key_id}", timestamp),
+            )
+        return {
+            "runner_id": runner_id,
+            "status": "ACTIVE",
+            "runner_key_id": claims.runner_key_id,
+            "worker_image_sha256": body.worker_image_sha256,
+            "enrollment_enforced": True,
+            "enrolled_at": timestamp,
+        }
+
     def enroll_runner(
         self,
         tenant_id: str,
@@ -863,6 +958,21 @@ class OperationalTelemetryRegistry:
         )
         return True
 
+    @staticmethod
+    def _heartbeat_body(report: SignedOperationalReport) -> WorkerHeartbeatBody:
+        response = report.response
+        if response.status != "ACCEPTED":
+            raise OperationalTelemetryError("worker_heartbeat_status_invalid", 422)
+        try:
+            body = WorkerHeartbeatBody.model_validate(response.body)
+        except ValueError as exc:
+            raise OperationalTelemetryError("worker_heartbeat_body_invalid", 422) from exc
+        if body.capacity_available > body.capacity_total:
+            raise OperationalTelemetryError("worker_heartbeat_capacity_invalid", 422)
+        if body.active_run_count > body.capacity_total:
+            raise OperationalTelemetryError("worker_heartbeat_active_count_invalid", 422)
+        return body
+
     def ingest_worker_heartbeat(
         self,
         report: SignedOperationalReport,
@@ -875,16 +985,7 @@ class OperationalTelemetryRegistry:
             report, trusted, required_scope=RunnerCommand.HEARTBEAT, now=current
         )
         response = report.response
-        if response.status != "ACCEPTED":
-            raise OperationalTelemetryError("worker_heartbeat_status_invalid", 422)
-        try:
-            body = WorkerHeartbeatBody.model_validate(response.body)
-        except ValueError as exc:
-            raise OperationalTelemetryError("worker_heartbeat_body_invalid", 422) from exc
-        if body.capacity_available > body.capacity_total:
-            raise OperationalTelemetryError("worker_heartbeat_capacity_invalid", 422)
-        if body.active_run_count > body.capacity_total:
-            raise OperationalTelemetryError("worker_heartbeat_active_count_invalid", 422)
+        body = self._heartbeat_body(report)
 
         received_at = to_utc_iso(current)
         observed_at = to_utc_iso(response.issued_at)
