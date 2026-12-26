@@ -869,7 +869,17 @@ class SubscriberGovernance:
         return f"{prefix}_{secrets.token_hex(12)}"
 
     def _token_digest(self, token: str) -> str:
-        return hmac.new(self._token_pepper, token.encode("utf-8"), hashlib.sha256).hexdigest()
+        # CodeQL py/weak-sensitive-data-hashing: false positive here. This is
+        # NOT password hashing and no password is stored anywhere in this
+        # module. `token` is a high-entropy random API token (minted with
+        # secrets.token_hex), and the digest is HMAC-SHA256 keyed with the
+        # server-side pepper `self._token_pepper` -- the standard construction
+        # for storing lookup digests of bearer tokens. A slow password KDF
+        # (bcrypt/argon2) would be wrong for this use. Evidence and discussion:
+        # PR #87 (Lyra, 2026-12-26).
+        return hmac.new(  # codeql[py/weak-sensitive-data-hashing]
+            self._token_pepper, token.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def _append_audit(
         self,
