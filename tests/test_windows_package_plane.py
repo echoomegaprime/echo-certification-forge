@@ -256,7 +256,7 @@ def test_git_intake_preserves_exact_commit_for_worker_reconciliation() -> None:
 
 
 def test_static_windows_observer_checks_digest_commit_and_authenticode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     source = tmp_path / "source"
     artifact = source / P8C_INSTALLER_NAME
@@ -288,6 +288,21 @@ def test_static_windows_observer_checks_digest_commit_and_authenticode(
     assert body.authenticode_status == "NotSigned"
     assert body.ready_candidate is False
     assert body.checks["artifact_digest"] is True
+
+    def no_submission(*args, **kwargs):
+        pytest.fail("local inspection attempted a network submission")
+
+    monkeypatch.setattr(urllib_request, "urlopen", no_submission)
+    assert worker_main([
+        "inspect", "--artifact", str(artifact), "--source-root", str(source),
+        "--artifact-sha256", digest, "--source-commit", P8C_SOURCE_COMMIT,
+        "--reference", str(artifact),
+    ]) == 0
+    local = json.loads(capsys.readouterr().out)
+    assert local["mode"] == "local_inspection"
+    assert local["observation"]["artifact_sha256"] == digest
+    assert local["observation"]["authenticode_status"] == "NotSigned"
+    assert local["observation"]["ready_candidate"] is False
 
     with pytest.raises(ValueError, match="filename"):
         inspect_windows_installer(
