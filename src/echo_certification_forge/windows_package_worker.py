@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .operational_telemetry import SignedOperationalReport
 from .runner import SignedRunCredential
 from .windows_package import (
+    WindowsPackageResultBody,
     file_sha256,
     inspect_windows_installer,
     load_runner_private_key,
@@ -66,6 +67,23 @@ def initialize_identity(private_key_path: Path, public_key_path: Path) -> dict[s
     return {"initialized": "true", "public_key_path": str(public_key_path)}
 
 
+def inspect_candidate(
+    artifact_path: Path,
+    source_root: Path,
+    expected_artifact_sha256: str,
+    expected_source_commit: str,
+    expected_reference: str,
+) -> WindowsPackageResultBody:
+    return inspect_windows_installer(
+        artifact_path,
+        source_root,
+        worker_image_sha256=file_sha256(Path(__file__).with_name("windows_package.py")),
+        expected_artifact_sha256=expected_artifact_sha256,
+        expected_source_commit=expected_source_commit,
+        expected_reference=expected_reference,
+    )
+
+
 def run_once(
     *,
     endpoint: str,
@@ -82,14 +100,8 @@ def run_once(
     credential = SignedRunCredential.model_validate_json(
         credential_path.read_text(encoding="utf-8")
     )
-    worker_image_sha256 = file_sha256(Path(__file__).with_name("windows_package.py"))
-    body = inspect_windows_installer(
-        artifact_path,
-        source_root,
-        worker_image_sha256=worker_image_sha256,
-        expected_artifact_sha256=expected_artifact_sha256,
-        expected_source_commit=expected_source_commit,
-        expected_reference=expected_reference,
+    body = inspect_candidate(
+        artifact_path, source_root, expected_artifact_sha256, expected_source_commit, expected_reference
     )
     response = sign_package_result(
         body,
@@ -126,18 +138,25 @@ def main(argv: list[str] | None = None) -> int:
     init_parser = subparsers.add_parser("init")
     init_parser.add_argument("--private-key", type=Path, required=True)
     init_parser.add_argument("--public-key", type=Path, required=True)
-    run_parser = subparsers.add_parser("run")
+    candidate = argparse.ArgumentParser(add_help=False)
+    candidate.add_argument("--artifact", type=Path, required=True)
+    candidate.add_argument("--source-root", type=Path, required=True)
+    candidate.add_argument("--artifact-sha256", required=True)
+    candidate.add_argument("--source-commit", required=True)
+    candidate.add_argument("--reference", required=True)
+    subparsers.add_parser("inspect", parents=[candidate], help="Check the installer locally with no network submission")
+    run_parser = subparsers.add_parser("run", parents=[candidate])
     run_parser.add_argument("--endpoint", required=True)
-    run_parser.add_argument("--artifact", type=Path, required=True)
-    run_parser.add_argument("--source-root", type=Path, required=True)
     run_parser.add_argument("--credential", type=Path, required=True)
     run_parser.add_argument("--private-key", type=Path, required=True)
-    run_parser.add_argument("--artifact-sha256", required=True)
-    run_parser.add_argument("--source-commit", required=True)
-    run_parser.add_argument("--reference", required=True)
     args = parser.parse_args(argv)
     if args.command == "init":
         result = initialize_identity(args.private_key, args.public_key)
+    elif args.command == "inspect":
+        body = inspect_candidate(
+            args.artifact, args.source_root, args.artifact_sha256, args.source_commit, args.reference
+        )
+        result = {"mode": "local_inspection", "observation": body.model_dump(mode="json")}
     else:
         result = run_once(
             endpoint=args.endpoint,
