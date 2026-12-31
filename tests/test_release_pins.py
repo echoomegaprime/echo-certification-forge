@@ -73,9 +73,24 @@ def test_deploy_default_manifest_digest_matches_the_enforced_pin() -> None:
     assert pinned and default and default.group(1) == pinned.group(1)
 
 
-def test_role_image_builds_survive_a_slow_package_download() -> None:
+def test_role_images_install_offline_from_the_wheel_context() -> None:
     for role in ROLES:
         dockerfile = _text(f"images/{role}/Dockerfile")
-        assert "PIP_DEFAULT_TIMEOUT=120" in dockerfile, role
-        assert "PIP_RETRIES=10" in dockerfile, role
-        assert "--require-hashes" in dockerfile, role
+        install = next(line for line in dockerfile.replace("\\\n", " ").splitlines() if "pip install" in line)
+        assert install.startswith("RUN --mount=type=bind,from=wheels,target=/wheels "), role
+        for flag in ("--no-index", "--find-links=/wheels", "--require-hashes", "--no-deps", "--no-cache-dir"):
+            assert flag in install.split(), (role, flag)
+        assert dockerfile.count("pip install") == 1, role
+        # A writable or copied mount would put the wheels into an image layer.
+        assert "rw" not in install.split()[1], role
+        assert "--from=wheels" not in dockerfile, role
+        assert not re.search(r"PIP_[A-Z_]*(TIMEOUT|RETRIES)", dockerfile), role
+        assert "--retries" not in install and "timeout" not in install, role
+
+
+def test_role_images_bound_the_one_network_step() -> None:
+    for role in ROLES:
+        dockerfile = _text(f"images/{role}/Dockerfile").replace("\\\n", " ")
+        upgrade = next(line for line in dockerfile.splitlines() if line.startswith("RUN apk "))
+        tries = [" ".join(part.split()) for part in upgrade.removeprefix("RUN ").split("||")]
+        assert tries == ["apk upgrade --no-cache --timeout 30"] * 3, role
