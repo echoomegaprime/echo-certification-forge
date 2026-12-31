@@ -3,7 +3,9 @@
 # run_p4_gate.sh — one-command, fail-closed driver for the P4 hostile-runner /
 # image-supply-chain acceptance gate. Reconstructed from the source scripts
 # (generate_p4_attestation_key.py, build_p4_images.py, seal_p4_images.py,
-# p4_hostile_acceptance.py) so a full P4 gate run is repeatable instead of ad-hoc.
+# p4_hostile_acceptance_hardened.py) so a full P4 gate run is repeatable instead of ad-hoc.
+# The hardened entry point is the one verify_p4_hardening.py accepts: it contains the public verifier
+# and gives each service 30 seconds to start.
 #
 # Needs rootful Docker + the pinned base image + cosign/trivy/clamav (FORGE or HAMMER).
 # The sealed records name the machine this really runs on; there is no override.
@@ -146,7 +148,7 @@ GATE_IMAGES="${SEALED}/images.json"
 RESULT="${RUN_DIR}/p4_hostile_result.json"
 log "running hostile-acceptance gate ..."
 set +e
-"${PY}" "${SRC}/scripts/p4_hostile_acceptance.py" \
+"${PY}" "${SRC}/scripts/p4_hostile_acceptance_hardened.py" \
   --images "${GATE_IMAGES}" \
   --sealed-manifest "${SEALED}/manifest.json" \
   --base-digest "${BASE_DIGEST}" \

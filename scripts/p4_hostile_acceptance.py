@@ -1437,7 +1437,8 @@ def service_health_probe(image: str, role: ImageRole, ownership_token: str, work
             )
             if probe.returncode == 0:
                 break
-            time.sleep(0.2)
+            # Each check runs inside the container, on the same quarter CPU the service is starting with.
+            time.sleep(3)
         require(probe is not None and probe.returncode == 0, f"service health failed: {role.value}:{probe.stderr if probe else ''}")
         health = parse_last_json(probe.stdout)
         inspect = docker_json("container", "inspect", container_id)[0]

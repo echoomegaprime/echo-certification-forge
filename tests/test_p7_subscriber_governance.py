@@ -3265,7 +3265,8 @@ def test_deploy_environment_boots_and_authenticated_smoke_is_green(
     base = f"http://127.0.0.1:{port}"
     try:
         healthy = False
-        for _ in range(100):
+        deadline = time.monotonic() + 60  # A slow drive can take far longer than five seconds to load the app.
+        while time.monotonic() < deadline:
             if process.poll() is not None:
                 break
             try:

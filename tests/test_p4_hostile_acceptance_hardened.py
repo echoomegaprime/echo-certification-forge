@@ -139,3 +139,9 @@ def test_main_layers_over_exact_entrypoint(monkeypatch) -> None:
         "arguments": ["--probe"],
         "enrich_wrapped": "enrich_report_hardened",
     }
+
+
+def test_the_gate_script_runs_the_hardened_entrypoint() -> None:
+    gate = (SCRIPT.parent / "run_p4_gate.sh").read_text(encoding="utf-8")
+    assert '"${SRC}/scripts/p4_hostile_acceptance_hardened.py"' in gate
+    assert "scripts/p4_hostile_acceptance.py" not in gate
