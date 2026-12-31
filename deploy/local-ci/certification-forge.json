@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0.0",
+  "repository": "echoomegaprime/echo-certification-forge",
+  "image": "python:3.13@sha256:c755b9da2bbf247d2ee0b9ea65436657f28b6e16fe086a8f5a3db99eea1d46de",
+  "install": [
+    {"name": "venv", "argv": ["python", "-m", "venv", "/deps/venv"], "timeout_s": 300},
+    {"name": "install", "argv": ["python", "-m", "pip", "install", "-e", ".[dev]"], "timeout_s": 900}
+  ],
+  "steps": [
+    {"name": "compileall", "argv": ["python", "-m", "compileall", "-q", "src", "tests"], "timeout_s": 300},
+    {"name": "pytest", "argv": ["python", "-m", "pytest", "-q", "--cov=echo_certification_forge", "--cov-branch", "--cov-report=term-missing"], "timeout_s": 1200},
+    {"name": "verify-p1", "argv": ["python", "scripts/verify_p1.py"], "timeout_s": 1200},
+    {"name": "p6-acceptance", "argv": ["python", "scripts/p6_acceptance.py"], "timeout_s": 600},
+    {"name": "p7-acceptance", "argv": ["python", "scripts/p7_acceptance.py"], "timeout_s": 600}
+  ],
+  "codeql": {
+    "cli": "codeql",
+    "steps": [
+      {"name": "codeql-version", "argv": ["codeql", "version"], "timeout_s": 120},
+      {"name": "codeql-database", "argv": ["codeql", "database", "create", "/scratch/database", "--language=python", "--source-root=/work", "--ram=3000", "--threads=0"], "timeout_s": 900},
+      {"name": "codeql-analyze", "argv": ["codeql", "database", "analyze", "/scratch/database", "codeql/python-queries:codeql-suites/python-security-extended.qls", "--format=sarif-latest", "--output=/scratch/codeql.sarif", "--sarif-category=/language:python", "--ram=3000", "--threads=0"], "timeout_s": 1800},
+      {"name": "codeql-gate", "argv": ["python", "scripts/local_ci.py", "--gate-sarif", "/scratch/codeql.sarif"], "timeout_s": 120}
+    ]
+  }
+}

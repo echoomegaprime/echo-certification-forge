@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from echo_certification_forge.canonical import sha256_bytes, to_utc_iso
+from echo_certification_forge.local_ci_evidence import EVIDENCE_KIND, verify_local_ci
 from echo_certification_forge.master_acceptance import MasterAcceptanceRunner
 from echo_certification_forge.product_readiness import create_product_readiness_envelope
 from echo_certification_forge.sandbox import DEFAULT_IMAGE, DockerSandbox
@@ -108,6 +109,28 @@ def _gate(
     return {"state": "COMPLETE", "evidence_sha256": digest}
 
 
+def _local_ci_gate(
+    path: Path,
+    public_key: Path,
+    source_commit: str,
+    release_key_id: str,
+) -> dict[str, str]:
+    raw = path.read_bytes()
+    runner_id = verify_local_ci(
+        raw,
+        public_key.read_text(encoding="ascii"),
+        repo=Path(__file__).resolve().parents[1],
+        source_commit=source_commit,
+        release_key_id=release_key_id,
+    )
+    return {
+        "state": "COMPLETE",
+        "evidence_sha256": sha256_bytes(raw),
+        "evidence_kind": EVIDENCE_KIND,
+        "runner_id": runner_id,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", type=Path, required=True)
@@ -125,11 +148,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--p6", type=Path, required=True)
     parser.add_argument("--p7", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
-    parser.add_argument("--ci", type=Path, required=True)
+    ci = parser.add_mutually_exclusive_group(required=True)
+    ci.add_argument("--ci", type=Path, help="hosted CI run record")
+    ci.add_argument("--local-ci", type=Path, help="signed own-machine run record")
+    parser.add_argument("--local-ci-public-key", type=Path)
     parser.add_argument("--sandbox-image", default=DEFAULT_IMAGE)
     parser.add_argument("--run-id")
     parser.add_argument("--valid-days", type=int, default=30)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.local_ci is None) != (args.local_ci_public_key is None):
+        parser.error("--local-ci and --local-ci-public-key must be given together")
+    return args
 
 
 def main() -> int:
@@ -158,7 +187,11 @@ def main() -> int:
         "P6": _gate("P6", args.p6, _p6),
         "P7": _gate("P7", args.p7, _p7),
         "SDK": _gate("SDK", args.sdk, _sdk),
-        "CI": _gate("CI", args.ci, lambda value: _ci(value, args.source_commit)),
+        "CI": (
+            _gate("CI", args.ci, lambda value: _ci(value, args.source_commit))
+            if args.local_ci is None
+            else _local_ci_gate(args.local_ci, args.local_ci_public_key, args.source_commit, signer.key_id)
+        ),
         "MASTER": {
             "state": "COMPLETE",
             "evidence_sha256": sha256_bytes(Path(master.artifact_path).read_bytes()),
@@ -180,6 +213,9 @@ def main() -> int:
         "release_verdict": "PRODUCTION_READY",
         "source_commit": args.source_commit,
         "master_run_id": master.run_id,
+        "ci_evidence": {
+            key: gates["CI"][key] for key in ("evidence_kind", "runner_id") if key in gates["CI"]
+        } or {"evidence_kind": "hosted-run"},
         "report": str(report),
         "report_sha256": sha256_bytes(report.read_bytes()),
     }, sort_keys=True))
