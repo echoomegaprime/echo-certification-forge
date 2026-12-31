@@ -10,8 +10,11 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCHED_BASE = "sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111"
-VULNERABLE_BASE = "sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df"
+PATCHED_BASE = "sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
+VULNERABLE_BASES = (
+    "sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df",
+    "sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111",
+)
 ROLES = ("runner", "custody", "anchor", "signer", "worker", "verifier")
 
 
@@ -24,7 +27,8 @@ def test_every_role_image_uses_the_patched_base() -> None:
         dockerfile = _text(f"images/{role}/Dockerfile")
         assert dockerfile.startswith(f"FROM python:3.12-alpine@{PATCHED_BASE}\n"), role
         assert f'org.opencontainers.image.base.digest="{PATCHED_BASE}"' in dockerfile, role
-        assert VULNERABLE_BASE not in dockerfile, role
+        assert not any(base in dockerfile for base in VULNERABLE_BASES), role
+        assert "RUN apk upgrade --no-cache \\\n" in dockerfile, role
 
 
 def test_sandbox_and_p4_gate_share_the_patched_base() -> None:
