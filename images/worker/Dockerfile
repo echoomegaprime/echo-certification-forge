@@ -20,8 +20,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/opt/echo \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_DEFAULT_TIMEOUT=120 \
-    PIP_RETRIES=10 \
     PIP_NO_CACHE_DIR=1 \
     ECHO_CERTFORGE_DB=/state/certforge.sqlite3 \
     ECHO_CERTFORGE_EVIDENCE_ROOT=/state/evidence \
@@ -29,9 +27,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ECHO_CERTFORGE_TRUSTED_KEYS=/state/trusted-public-keys
 
 COPY images/requirements.lock /tmp/requirements.lock
+# apk is the only step that needs the network. A stalled transfer is cut after 30s; three tries, then fail.
 RUN apk upgrade --no-cache \
-    && python -m pip install --root-user-action=ignore --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
-    && rm -f /tmp/requirements.lock \
+        --timeout 30 \
+    || apk upgrade --no-cache --timeout 30 \
+    || apk upgrade --no-cache --timeout 30
+# "wheels" is a named build context that scripts/build_p4_images.py fills and checks on the host
+# (--build-context wheels=DIR). Without it the build stops at "docker.io/library/wheels".
+RUN --mount=type=bind,from=wheels,target=/wheels \
+    python -m pip install --root-user-action=ignore --no-cache-dir --no-index --find-links=/wheels --require-hashes --no-deps -r /tmp/requirements.lock
+RUN rm -f /tmp/requirements.lock \
     && addgroup -S -g 65532 certforge \
     && adduser -S -D -H -u 65532 -G certforge -s /sbin/nologin certforge \
     && mkdir -p /opt/echo /state /run/certforge \
