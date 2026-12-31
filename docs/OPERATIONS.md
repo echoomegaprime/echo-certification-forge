@@ -66,6 +66,59 @@ The Echo GitHub Autonomy production collector must use profile
 `echo-github-autonomy-remote-mcp-v2` and exactly the three governed accounts.
 Profile v1 and evidence containing the retired `Bmcbob76` identity fail closed.
 
+## Releasing to FORGE
+
+Use `deploy/release_forge.sh`, not `deploy_forge.sh` on its own: the latter does not know
+`echo-certforge-dispatcher-2`.
+
+```bash
+export ECHO_CERTFORGE_PROD_ADAPTER_DIR=<qualified adapter directory>
+deploy/release_forge.sh seal   <full-sha> <work-dir> --check
+deploy/release_forge.sh seal   <full-sha> <work-dir>
+deploy/release_forge.sh deploy <full-sha> <work-dir> --check
+deploy/release_forge.sh deploy <full-sha> <work-dir>
+```
+
+`--check` runs the mode's checks and stops: nothing is signed, no service is touched and nothing
+is written outside the work folder. It does not run master acceptance or `deploy_forge.sh`, so
+their own checks can still refuse the real run.
+
+The work folder holds what qualification produced:
+
+| Path | Content |
+| --- | --- |
+| `candidate/` | Clone at the exact commit, with `.ci-venv/` and the `artifacts/` of this qualification |
+| `hosted-ci.json` | Hosted run: `status`, `conclusion`, `headSha` |
+| `p4-runs/` | P4 gate run, including its JSON report |
+| `status.txt` | One line per gate result, then `DONE commit=<sha>` |
+
+Every gate line ends with the commit it ran on. A gate that produces a report also names that
+report's SHA-256, so a report left over from another run is refused. The last line for a gate and
+commit counts.
+
+```text
+<time> ci install rc=0 commit=<sha>
+<time> ci compileall rc=0 commit=<sha>
+<time> ci pytest rc=0 commit=<sha>
+<time> ci verify_p1 rc=0 commit=<sha> report=<sha256 of artifacts/p1_verification_report.json>
+<time> ci p6 rc=0 commit=<sha> report=<sha256 of artifacts/p6_acceptance.summary.json>
+<time> ci p7 rc=0 commit=<sha> report=<sha256 of artifacts/p7_acceptance_report.json>
+<time> P4 exit=0 commit=<sha> report=<sha256 of the P4 report>
+DONE commit=<sha>
+```
+
+P2 and P3 evidence is the copy committed at that commit; P3's recorded source digests must match it.
+
+`deploy` refuses while a run is claimed or executing, copies the database into the work folder,
+keeps the second dispatcher off while `deploy_forge.sh` promotes, then rewrites only the two release
+lines of its `10-release.conf`. A second dispatcher that was stopped or failed is bound but not
+started; one that is not installed is not created. On any failure its drop-in and running state are
+put back. `RESTORE OF echo-certforge-dispatcher-2 FAILED` means they were not: the lines after it
+give the state left behind.
+
+If the failure comes after `deploy_forge.sh` succeeded, the API and first dispatcher stay on the
+new release while the second dispatcher gets its old binding back. Check all three before leaving.
+
 ## Secret scan
 
 Run a redacted full-history scan before promoting a SHA:
