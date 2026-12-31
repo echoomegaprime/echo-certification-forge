@@ -3,9 +3,12 @@
 # run_p4_gate.sh — one-command, fail-closed driver for the P4 hostile-runner /
 # image-supply-chain acceptance gate. Reconstructed from the source scripts
 # (generate_p4_attestation_key.py, build_p4_images.py, seal_p4_images.py,
-# p4_hostile_acceptance.py) so a full P4 gate run is repeatable instead of ad-hoc.
+# p4_hostile_acceptance_hardened.py) so a full P4 gate run is repeatable instead of ad-hoc.
+# The hardened entry point is the one verify_p4_hardening.py accepts: it contains the public verifier
+# and gives each service 30 seconds to start.
 #
-# MUST run on FORGE (rootful Docker + the pinned base image + cosign/trivy/clamav).
+# Needs rootful Docker + the pinned base image + cosign/trivy/clamav (FORGE or HAMMER).
+# The sealed records name the machine this really runs on; there is no override.
 # It clones the repo at an EXACT commit, builds all 12 role images from that
 # commit, seals their identities, then runs the 14-step hostile-acceptance gate
 # and prints the verdict. Nothing is faked; every step fails closed.
@@ -25,7 +28,7 @@ set -Eeuo pipefail
 REPO_URL="${REPO_URL:-https://github.com/ECHO-OMEGA-PRIME/echo-certification-forge}"
 BRANCH="${BRANCH:-feat/certforge-r5-negative-controls}"
 GIT_CRED_FILE="${GIT_CRED_FILE:-/home/forge/.config/echo/omega_git_creds}"
-BASE_DIGEST="${BASE_DIGEST:-sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111}"
+BASE_DIGEST="${BASE_DIGEST:-sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc}"
 CLAMAV_IMAGE="${CLAMAV_IMAGE:-clamav/clamav@sha256:7f5389ccaa2368c383fa80e167ccfe44348d71e685f926fce4755eed1757673a}"
 COSIGN="${COSIGN:-/home/forge/.cache/echo-certforge/p4-9c07eb7/tools/cosign/cosign}"
 TRIVY="${TRIVY:-/home/forge/.cache/echo-certforge/p4-9c07eb7/tools/trivy/trivy}"
@@ -65,6 +68,11 @@ command -v docker >/dev/null || die "docker not on PATH"
 docker image inspect "python:3.12-alpine@${BASE_DIGEST}" >/dev/null 2>&1 || die "pinned base image absent: python:3.12-alpine@${BASE_DIGEST}"
 docker image inspect "${CLAMAV_IMAGE}" >/dev/null 2>&1 || die "pinned clamav image absent: ${CLAMAV_IMAGE}"
 "${PY}" -c 'import cryptography, pydantic' 2>/dev/null || die "python ${PY} lacks cryptography/pydantic"
+"${PY}" -m pip --version >/dev/null 2>&1 || die "python ${PY} lacks pip (the image wheels are downloaded on the host)"
+[[ "$(docker info --format '{{.SecurityOptions}}')" != *rootless* ]] || die "docker is rootless"
+BUILD_HOST_IP="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+[[ -n "${BUILD_HOST_IP}" ]] || die "cannot tell this machine's address"
+BUILD_HOST_IDENTITY="$(hostname -s):${BUILD_HOST_IP}:rootful-docker"
 
 RUN_DIR="${WORK_ROOT}/${TAG_PREFIX}-${RUN_LABEL}"
 SRC="${RUN_DIR}/src"
@@ -127,6 +135,7 @@ log "sealing image identities ..."
   --base-digest "${BASE_DIGEST}" \
   --trivy "${TRIVY}" \
   --attestation-private-key "${KEYS}/p4-attestation-private.pem" \
+  --build-host-identity "${BUILD_HOST_IDENTITY}" \
   --output-dir "${SEALED}" \
   --manifest "${SEALED}/manifest.json"
 log "sealed manifest: ${SEALED}/manifest.json"
@@ -139,7 +148,7 @@ GATE_IMAGES="${SEALED}/images.json"
 RESULT="${RUN_DIR}/p4_hostile_result.json"
 log "running hostile-acceptance gate ..."
 set +e
-"${PY}" "${SRC}/scripts/p4_hostile_acceptance.py" \
+"${PY}" "${SRC}/scripts/p4_hostile_acceptance_hardened.py" \
   --images "${GATE_IMAGES}" \
   --sealed-manifest "${SEALED}/manifest.json" \
   --base-digest "${BASE_DIGEST}" \

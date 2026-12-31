@@ -10,8 +10,11 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCHED_BASE = "sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111"
-VULNERABLE_BASE = "sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df"
+PATCHED_BASE = "sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc"
+VULNERABLE_BASES = (
+    "sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df",
+    "sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111",
+)
 ROLES = ("runner", "custody", "anchor", "signer", "worker", "verifier")
 
 
@@ -24,7 +27,8 @@ def test_every_role_image_uses_the_patched_base() -> None:
         dockerfile = _text(f"images/{role}/Dockerfile")
         assert dockerfile.startswith(f"FROM python:3.12-alpine@{PATCHED_BASE}\n"), role
         assert f'org.opencontainers.image.base.digest="{PATCHED_BASE}"' in dockerfile, role
-        assert VULNERABLE_BASE not in dockerfile, role
+        assert not any(base in dockerfile for base in VULNERABLE_BASES), role
+        assert "RUN apk upgrade --no-cache \\\n" in dockerfile, role
 
 
 def test_sandbox_and_p4_gate_share_the_patched_base() -> None:
@@ -67,3 +71,26 @@ def test_deploy_default_manifest_digest_matches_the_enforced_pin() -> None:
     default = re.search(r'TRUSTED_MANIFEST_SHA256="\$\{ECHO_CERTFORGE_TRUSTED_MANIFEST_SHA256:-([0-9a-f]{64})\}"',
                         script)
     assert pinned and default and default.group(1) == pinned.group(1)
+
+
+def test_role_images_install_offline_from_the_wheel_context() -> None:
+    for role in ROLES:
+        dockerfile = _text(f"images/{role}/Dockerfile")
+        install = next(line for line in dockerfile.replace("\\\n", " ").splitlines() if "pip install" in line)
+        assert install.startswith("RUN --mount=type=bind,from=wheels,target=/wheels "), role
+        for flag in ("--no-index", "--find-links=/wheels", "--require-hashes", "--no-deps", "--no-cache-dir"):
+            assert flag in install.split(), (role, flag)
+        assert dockerfile.count("pip install") == 1, role
+        # A writable or copied mount would put the wheels into an image layer.
+        assert "rw" not in install.split()[1], role
+        assert "--from=wheels" not in dockerfile, role
+        assert not re.search(r"PIP_[A-Z_]*(TIMEOUT|RETRIES)", dockerfile), role
+        assert "--retries" not in install and "timeout" not in install, role
+
+
+def test_role_images_bound_the_one_network_step() -> None:
+    for role in ROLES:
+        dockerfile = _text(f"images/{role}/Dockerfile").replace("\\\n", " ")
+        upgrade = next(line for line in dockerfile.splitlines() if line.startswith("RUN apk "))
+        tries = [" ".join(part.split()) for part in upgrade.removeprefix("RUN ").split("||")]
+        assert tries == ["apk upgrade --no-cache --timeout 30"] * 3, role

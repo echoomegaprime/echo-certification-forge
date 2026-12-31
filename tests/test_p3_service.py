@@ -4,6 +4,7 @@ import base64
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from echo_certification_forge.anchor import (
@@ -34,6 +35,12 @@ from echo_certification_forge.runner import (
 )
 
 NOW = datetime.now(UTC)
+
+
+@pytest.fixture(autouse=True)
+def _start_the_clock_with_the_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The credential lasts ten minutes. Counted from import, it has expired when a slow full run gets here.
+    monkeypatch.setitem(globals(), "NOW", datetime.now(UTC))
 
 
 def _custody_context(tmp_path: Path):

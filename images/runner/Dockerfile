@@ -1,4 +1,4 @@
-FROM python:3.12-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111
+FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
 
 ARG SOURCE_REVISION=unknown
 ARG IMAGE_VARIANT=unknown
@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.title="Echo Certification Forge Runner" \
       org.opencontainers.image.source="https://github.com/ECHO-OMEGA-PRIME/echo-certification-forge" \
       org.opencontainers.image.revision="${SOURCE_REVISION}" \
       org.opencontainers.image.base.name="python:3.12-alpine" \
-      org.opencontainers.image.base.digest="sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111" \
+      org.opencontainers.image.base.digest="sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc" \
       echo.certforge.image.role="runner" \
       echo.certforge.image.variant="${IMAGE_VARIANT}" \
       echo.certforge.admission.policy="${ADMISSION_POLICY_ID}" \
@@ -23,8 +23,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 COPY images/requirements.lock /tmp/requirements.lock
-RUN python -m pip install --root-user-action=ignore --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
-    && rm -f /tmp/requirements.lock \
+# apk is the only step that needs the network. A stalled transfer is cut after 30s; three tries, then fail.
+RUN apk upgrade --no-cache \
+        --timeout 30 \
+    || apk upgrade --no-cache --timeout 30 \
+    || apk upgrade --no-cache --timeout 30
+# "wheels" is a named build context that scripts/build_p4_images.py fills and checks on the host
+# (--build-context wheels=DIR). Without it the build stops at "docker.io/library/wheels".
+RUN --mount=type=bind,from=wheels,target=/wheels \
+    python -m pip install --root-user-action=ignore --no-cache-dir --no-index --find-links=/wheels --require-hashes --no-deps -r /tmp/requirements.lock
+RUN rm -f /tmp/requirements.lock \
     && addgroup -S -g 65532 certforge \
     && adduser -S -D -H -u 65532 -G certforge -s /sbin/nologin certforge \
     && mkdir -p /opt/echo /workspace \
