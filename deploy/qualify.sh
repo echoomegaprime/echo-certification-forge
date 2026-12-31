@@ -98,6 +98,7 @@ local_ci() {
   local rc
   "$PY" scripts/local_ci.py --repo "$C" --commit "$SHA" --plan deploy/local-ci/certification-forge.json \
     --output "$W/local-ci" --signing-key "$RUNNER_KEY" \
+    --tools "${CERTFORGE_SCANNER_TOOLS:-$BASE/scanners}" \
     --runner-id "${CERTFORGE_RUNNER_ID:-$(hostname -s)}"
   rc=$?
   if [ -f "$W/local-ci/local-ci-record.json" ]; then

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import io
 import json
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -24,6 +27,7 @@ from echo_certification_forge.local_ci_evidence import (
     plan_steps,
     verify_local_ci,
 )
+from echo_certification_forge.local_ci_scanners import REVIEWED_PATH, TOOLS, parse_reviewed, tool_digest
 from echo_certification_forge.signing import Ed25519VerdictSigner
 
 
@@ -50,6 +54,19 @@ def _script(name: str):
 local_ci = _script("local_ci")
 
 
+RULES_PATH = "deploy/local-ci/semgrep-rules.yml"
+RULES = "rules: []\n"
+VERSIONS = {"gitleaks": "8.30.1", "trufflehog": "3.101.0", "semgrep": "1.190.0", "bandit": "1.9.4"}
+PLACEHOLDER = "FILL-IN-SHA256-FROM-THE-REAL-MACHINE"
+TOOL_FILES = {name: (name if name in ("gitleaks", "trufflehog") else f"{name}-{VERSIONS[name]}-py3-none-any.whl")
+              for name in VERSIONS}
+
+
+def _pinned(name: str) -> str:
+    content = f"{name} program".encode()
+    return tool_digest([{"file": TOOL_FILES[name], "sha256": sha256_bytes(content)}])
+
+
 def _step(name: str, *argv: str, timeout_s: int = 30) -> dict:
     return {"name": name, "argv": list(argv), "timeout_s": timeout_s}
 
@@ -62,6 +79,11 @@ def _plan() -> dict:
         "packages": {"extras": ["dev"], "also": ["editables"]},
         "install": [_step("install", "python", "-m", "pip", "install", "-e", ".")],
         "steps": [_step("tests", "python", "-m", "pytest"), _step("acceptance", "python", "check.py")],
+        "scanners": {
+            "rules": {"path": RULES_PATH, "sha256": sha256_bytes(RULES.encode())},
+            "timeout_s": 30,
+            "tools": {name: {"version": VERSIONS[name], "sha256": _pinned(name)} for name in TOOLS},
+        },
     }
 
 
@@ -86,7 +108,7 @@ def _commit(repo: Path, files: dict[str, str]) -> str:
 class Lab:
     """A tiny repository with a committed plan, and a docker stand-in that records its calls."""
 
-    def __init__(self, root: Path, plan: dict | None = None) -> None:
+    def __init__(self, root: Path, plan: dict | None = None, files: dict[str, str] | None = None) -> None:
         self.root = root
         self.signer = Ed25519VerdictSigner.generate()
         self.repo = root / "repo"
@@ -98,29 +120,53 @@ class Lab:
             RUNNER_KEYS_PATH: json.dumps({"schema_version": "1.0.0", "runner_key_ids": [self.signer.key_id]}),
             "check.py": "print('ok')\n",
             "pyproject.toml": PYPROJECT,
+            RULES_PATH: RULES,
+            REVIEWED_PATH: json.dumps({"schema_version": "1.0.0", "findings": []}),
+            **(files or {}),
         })
-        self.calls = root / "calls.jsonl"
+        self.tools = root / "tools"
+        for name, file in TOOL_FILES.items():
+            (self.tools / name).mkdir(parents=True)
+            (self.tools / name / file).write_bytes(f"{name} program".encode())
+        self.calls = root / "calls.log"
         self.behaviour = root / "behaviour.json"
         self.behaviour.write_text("{}", encoding="utf-8")
         self.stub = root / "docker_stub.py"
-        self.stub.write_text(
-            f"""import json, sys, time
-args = sys.argv[1:]
-with open({str(self.calls)!r}, "a") as log:
-    log.write(json.dumps(args) + "\\n")
-behaviour = json.load(open({str(self.behaviour)!r}))
-if args[0] == "cp":
-    sys.stdin.buffer.read()
-if args[0] == "run":
-    step = args[args.index("--name") + 1].split("-", 4)[4]
-    print("ran", step)
-    sys.stdout.flush()
-    if step == behaviour.get("hang"):
-        time.sleep(60)
-    sys.exit(1 if step == behaviour.get("fail") else 0)
+        # A shell script: a run makes dozens of docker calls, and only the four scans need Python.
+        self.scan = root / "scan_stub.py"
+        self.scan.write_text(
+            """import json, sys, tarfile
+tool, volume, behaviour = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
+with tarfile.open(volume) as archive:
+    files = {m.name.removeprefix("data/"): archive.extractfile(m).read()
+             for m in archive.getmembers() if m.isfile()}
+if tool in behaviour.get("output", {}):
+    sys.exit(sys.stdout.write(behaviour["output"][tool]) and 0)
+hits = [(name, number) for name, data in sorted(files.items())
+        for number, line in enumerate(data.split(b"\\n"), 1)
+        if ("PLANTED-" + tool).encode() in line]
+size = sum(map(len, files.values()))
+if tool == "gitleaks":
+    print("INF scanned ~%d bytes" % size, file=sys.stderr)
+    print(json.dumps([{"RuleID": "token", "File": "/work/" + n, "StartLine": k, "EndLine": k} for n, k in hits]))
+elif tool == "trufflehog":
+    print(json.dumps({"msg": "finished scanning", "bytes": size}), file=sys.stderr)
+    for n, k in hits:
+        print(json.dumps({"DetectorName": "Token", "Raw": "RAW-SECRET-VALUE",
+                          "SourceMetadata": {"Data": {"Filesystem": {"file": "/work/" + n, "line": k}}}}))
+elif tool == "semgrep":
+    print(json.dumps({"errors": [], "paths": {"scanned": sorted(files)}, "results": [
+        {"check_id": "rules.x", "path": "/work/" + n, "start": {"line": k}, "end": {"line": k},
+         "extra": {"severity": "ERROR", "lines": "RAW-SECRET-VALUE"}} for n, k in hits]}))
+else:
+    print(json.dumps({"errors": [], "metrics": dict.fromkeys([*files, "_totals"], {}), "results": [
+        {"test_id": "B1", "filename": "/work/" + n, "line_range": [k], "issue_severity": "HIGH",
+         "code": "RAW-SECRET-VALUE"} for n, k in hits]}))
 """,
             encoding="utf-8",
         )
+        self.stub = root / "docker_stub.sh"
+        self.stub.write_text(self._docker_script(), encoding="utf-8")
 
         self.pip_calls = root / "pip.jsonl"
         self.pip = root / "pip_stub.py"
@@ -134,19 +180,53 @@ destination = pathlib.Path(sys.argv[sys.argv.index("--dest") + 1])
             encoding="utf-8",
         )
 
-    def run(self, **behaviour: str) -> dict:
+    def _docker_script(self) -> str:
+        """Logs each call, keeps what was copied into a volume, and plays the plan's steps."""
+        return f"""root={shlex.quote(str(self.root))}
+{{ for a in "$@"; do printf '%s\\037' "$a"; done; echo; }} >>"$root/calls.log"
+case $1 in
+  cp) cat >"$root/${{3%-copy:/v}}.tar" ;;
+  run)
+    . "$root/behaviour.sh"
+    for a in "$@"; do
+      [ "$previous" = --name ] && step=${{a#certforge-local-ci-*-}}
+      case $a in *-scanned:/work:ro) volume=${{a%%:*}} ;; esac
+      previous=$a
+    done
+    case $step in
+      *-scan) ;;
+      *) echo "ran $step" ;;
+    esac
+    case $step in
+      gitleaks-version) echo "${{version:-8.30.1}}" ;;
+      trufflehog-version) echo "trufflehog ${{version:-3.101.0}}" ;;
+      semgrep-version) echo "${{version:-1.190.0}}" ;;
+      bandit-version) echo "bandit ${{version:-1.9.4}}" ;;
+    esac
+    [ "$step" != "$hang" ] || exec sleep 60
+    case $step in
+      *-scan) {shlex.quote(sys.executable)} -S "$root/scan_stub.py" "${{step%-scan}}" "$root/$volume.tar" "$root/behaviour.json" ;;
+    esac
+    [ "$step" != "$fail" ] ;;
+esac
+"""
+
+    def run(self, **behaviour) -> dict:
         self.behaviour.write_text(json.dumps(behaviour), encoding="utf-8")
+        (self.root / "behaviour.sh").write_text("".join(
+            f"{key}={shlex.quote(str(behaviour.get(key, '')))}\n" for key in ("fail", "hang", "version")
+        ), encoding="utf-8")
         return local_ci.run_local_ci(
             repo=self.repo, commit=self.commit, plan_path=PLAN_PATH, output=self.root / "out",
-            signer=self.signer, runner_id="hammer", docker=(sys.executable, str(self.stub)),
-            pip=(sys.executable, str(self.pip)),
+            signer=self.signer, runner_id="hammer", docker=("sh", str(self.stub)),
+            pip=(sys.executable, str(self.pip)), tools=self.tools,
         )
 
     def record(self) -> dict:
         return json.loads((self.root / "out" / local_ci.RECORD_NAME).read_bytes())
 
     def docker_calls(self) -> list[list[str]]:
-        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+        return [line.split("\x1f")[:-1] for line in self.calls.read_text().splitlines()]
 
     def verify(self, record: bytes | None = None, **overrides) -> str:
         options = {
@@ -172,9 +252,23 @@ def lab(tmp_path: Path) -> Lab:
     return Lab(tmp_path)
 
 
-@pytest.fixture
-def passed(lab: Lab) -> Lab:
+@pytest.fixture(scope="module")
+def _one_passing_run(tmp_path_factory: pytest.TempPathFactory) -> Lab:
+    lab = Lab(tmp_path_factory.mktemp("passed"))
     lab.run()
+    return lab
+
+
+@pytest.fixture
+def passed(_one_passing_run: Lab, tmp_path: Path) -> Lab:
+    """A private copy of one passing run, so it happens once rather than for every refusal test."""
+    root = tmp_path / "passed"
+    shutil.copytree(_one_passing_run.root, root, symlinks=True)
+    lab = copy.copy(_one_passing_run)
+    lab.root, lab.repo, lab.tools = root, root / "repo", root / "tools"
+    lab.calls, lab.behaviour = root / "calls.log", root / "behaviour.json"
+    lab.pip_calls, lab.pip, lab.stub = root / "pip.jsonl", root / "pip_stub.py", root / "docker_stub.sh"
+    lab.stub.write_text(lab._docker_script(), encoding="utf-8")
     return lab
 
 
@@ -225,37 +319,8 @@ def test_failed_or_timed_out_step_fails_the_signed_run(tmp_path: Path, behaviour
         lab.verify()
 
 
-def test_missing_codeql_fails_the_run(tmp_path: Path) -> None:
-    plan = _plan()
-    plan["codeql"] = {"cli": "certforge-no-such-codeql",
-                      "steps": [_step("codeql-analyze", "codeql", "database", "analyze")]}
-    lab = Lab(tmp_path, plan)
-    payload = lab.run()
-    assert payload["conclusion"] == "failure"
-    assert "codeql CLI not found" in payload["error"]
-    assert payload["steps"][-1]["exit_code"] is None
-    with pytest.raises(ValueError):
-        lab.verify()
-
-
-def test_codeql_runs_without_network_from_its_own_volume(tmp_path: Path, monkeypatch) -> None:
-    distribution = tmp_path / "codeql-dist"
-    (distribution / "python").mkdir(parents=True)
-    cli = distribution / "codeql"
-    cli.write_text("#!/bin/sh\n", encoding="utf-8")
-    monkeypatch.setattr(local_ci.shutil, "which", lambda name: str(cli))
-    plan = _plan()
-    plan["codeql"] = {"cli": "codeql", "steps": [_step("codeql-analyze", "codeql", "database", "analyze")]}
-    lab = Lab(tmp_path, plan)
-    assert lab.run()["conclusion"] == "success"
-    analysis = [call for call in lab.docker_calls() if call[0] == "run"][-1]
-    assert analysis[analysis.index("--network") + 1] == "none"
-    assert any(arg.endswith("-codeql:/codeql:ro") for arg in analysis)
-    assert lab.verify() == "hammer"
-
-
 def test_docker_outage_is_a_signed_failure(lab: Lab) -> None:
-    lab.stub.write_text("import sys\nsys.exit(125)\n", encoding="utf-8")
+    lab.stub.write_text("exit 125\n", encoding="utf-8")
     payload = lab.run()
     assert payload["conclusion"] == "failure"
     assert "docker" in payload["error"]
@@ -551,16 +616,6 @@ def test_plan_has_every_ci_run_step_in_order() -> None:
     assert [argv for argv in planned if argv in commands] == commands
 
 
-def test_plan_covers_the_codeql_workflow() -> None:
-    workflow = (ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
-    assert not _workflow_commands("codeql.yml")
-    assert "languages: python" in workflow and "queries: security-extended" in workflow
-    steps = {s["name"]: s["argv"] for s in parse_plan((ROOT / PLAN_PATH).read_bytes())["codeql"]["steps"]}
-    assert "--language=python" in steps["codeql-database"]
-    assert any(arg.endswith("python-security-extended.qls") for arg in steps["codeql-analyze"])
-    assert "--gate-sarif" in steps["codeql-gate"]
-
-
 @pytest.mark.parametrize("change,message", [
     (lambda p: p.update(extra=1), "unknown fields"),
     (lambda p: p["steps"][0].update(shell=True), "unknown fields"),
@@ -569,6 +624,11 @@ def test_plan_covers_the_codeql_workflow() -> None:
     (lambda p: p["steps"].clear(), "non-empty"),
     (lambda p: p["steps"][0].update(name="../escape"), "name is invalid"),
     (lambda p: p["steps"][0].update(name="install"), "unique"),
+    (lambda p: p["steps"][0].update(name="gitleaks-scan"), "unique"),
+    (lambda p: p.pop("scanners"), "missing fields"),
+    (lambda p: p["scanners"]["tools"].pop("bandit"), "missing fields"),
+    (lambda p: p["scanners"]["tools"]["semgrep"].update(argv=["true"]), "unknown fields"),
+    (lambda p: p["scanners"]["rules"].update(sha256="unset"), "sha256"),
 ])
 def test_plan_is_strict(change, message: str) -> None:
     plan = _plan()
@@ -577,24 +637,256 @@ def test_plan_is_strict(change, message: str) -> None:
         parse_plan(json.dumps(plan).encode())
 
 
-@pytest.mark.parametrize("level,severity,expected", [
-    ("warning", "5.0", 0),
-    ("warning", "7.5", 1),
-    ("error", None, 1),
+PLANTED = "token = 'PLANTED-gitleaks'  # PLANTED-trufflehog PLANTED-semgrep PLANTED-bandit\n"
+
+
+def _outputs(lab: Lab) -> str:
+    """Everything a run leaves behind that a person could read."""
+    return "".join(p.read_text(encoding="utf-8") for p in (lab.root / "out").rglob("*") if p.is_file())
+
+
+def _reviewed(*tools: str, line: str = PLANTED.rstrip("\n"), file: str = "app.py") -> str:
+    rules = {"gitleaks": "token", "trufflehog": "Token", "semgrep": "rules.x", "bandit": "B1"}
+    return json.dumps({"schema_version": "1.0.0", "findings": [
+        {"tool": tool, "rule": rules[tool], "file": file, "line_sha256": sha256_bytes(line.encode()),
+         "reason": "test fixture, not a credential", "reviewed_by": "owner"} for tool in tools
+    ]})
+
+
+def _scan_codes(payload: dict) -> dict:
+    return {s["name"].removesuffix("-scan"): s["exit_code"] for s in payload["steps"]
+            if s["name"].endswith("-scan")}
+
+
+def test_clean_repository_passes_all_four_scanners(passed: Lab) -> None:
+    payload = passed.record()["payload"]
+    assert _scan_codes(payload) == dict.fromkeys(TOOLS, 0)
+    scanners = payload["scanners"]
+    assert scanners["findings"] == scanners["stale_reviewed"] == []
+    assert scanners["rules_sha256"] == sha256_bytes(RULES.encode())
+    for name in TOOLS:
+        assert scanners["tools"][name] == {
+            "version": VERSIONS[name], "sha256": _pinned(name),
+            "files": [{"file": TOOL_FILES[name], "sha256": sha256_bytes(f"{name} program".encode())}],
+        }
+    assert passed.verify() == "hammer"
+
+
+def test_scanners_see_the_source_read_only_without_a_network(passed: Lab) -> None:
+    scans = [c for c in passed.docker_calls() if c[0] == "run" and c[c.index("--name") + 1].endswith("-scan")]
+    assert len(scans) == 4
+    for call in scans:
+        assert call[call.index("--network") + 1] == "none"
+        mounts = [call[i + 1] for i, arg in enumerate(call) if arg == "-v"]
+        assert all(mount.endswith(":ro") for mount in mounts)
+        assert call[call.index("-w") + 1] == "/tmp"  # never inside the scanned source
+    command = {c[c.index("--name") + 1].split("-", 4)[4]: " ".join(c) for c in scans}
+    assert "--no-verification --no-update" in command["trufflehog-scan"]
+    assert "--redact=100" in command["gitleaks-scan"]
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_planted_secret_is_found_and_never_printed(tmp_path: Path, tool: str) -> None:
+    lab = Lab(tmp_path, files={"app.py": f"x = 'PLANTED-{tool}'\n"})
+    payload = lab.run()
+    assert payload["conclusion"] == "failure"
+    assert _scan_codes(payload) == {name: int(name == tool) for name in TOOLS}  # the others still ran
+    [finding] = payload["scanners"]["findings"]
+    assert (finding["tool"], finding["file"], finding["line"]) == (tool, "app.py", 1)
+    assert finding["line_sha256"] == sha256_bytes(f"x = 'PLANTED-{tool}'".encode())
+    assert "app.py" in (lab.root / "out" / "logs" / f"{tool}-scan.log").read_text(encoding="utf-8")
+    assert "RAW-SECRET-VALUE" not in _outputs(lab)
+    with pytest.raises(ValueError):
+        lab.verify()
+
+
+def test_listed_findings_pass(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, files={"app.py": PLANTED, REVIEWED_PATH: _reviewed(*TOOLS)})
+    assert lab.run()["conclusion"] == "success"
+    assert len(lab.record()["payload"]["scanners"]["findings"]) == 4
+    assert lab.verify() == "hammer"
+
+
+def test_changed_line_is_no_longer_covered_and_the_old_entry_is_reported(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, files={"app.py": PLANTED, REVIEWED_PATH: _reviewed("gitleaks")})
+    lab.commit = _commit(lab.repo, {"app.py": "token = 'PLANTED-gitleaks-changed'\n"})
+    payload = lab.run()
+    assert payload["conclusion"] == "failure"
+    assert _scan_codes(payload)["gitleaks"] == 1
+    old = ["gitleaks", "token", "app.py", sha256_bytes(PLANTED.rstrip("\n").encode())]
+    assert payload["scanners"]["stale_reviewed"] == [old]
+    assert "no_longer_found" in (lab.root / "out" / "logs" / "gitleaks-scan.log").read_text(encoding="utf-8")
+
+
+def test_gone_finding_is_reported_without_failing(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, files={REVIEWED_PATH: _reviewed("bandit")})
+    assert lab.run()["conclusion"] == "success"
+    assert [item[0] for item in lab.record()["payload"]["scanners"]["stale_reviewed"]] == ["bandit"]
+    assert lab.verify() == "hammer"
+
+
+@pytest.mark.parametrize("entry", [
+    {"reason": ""}, {"reviewed_by": " "}, {"tool": "other"}, {"extra": "x"},
 ])
-def test_codeql_gate(tmp_path: Path, level: str, severity: str | None, expected: int) -> None:
-    rule = {"id": "py/x", "defaultConfiguration": {"level": level},
-            "properties": {"security-severity": severity} if severity else {}}
-    report = tmp_path / "codeql.sarif"
-    report.write_text(json.dumps({"runs": [{
-        "tool": {"driver": {"name": "CodeQL", "rules": []}, "extensions": [{"rules": [rule]}]},
-        "results": [{"ruleId": "py/x"}],
-    }]}), encoding="utf-8")
-    assert local_ci.gate_sarif(report) == expected
+def test_reviewed_entry_needs_reason_and_reviewer(tmp_path: Path, entry: dict) -> None:
+    listed = json.loads(_reviewed("gitleaks"))
+    listed["findings"][0].update(entry)
+    lab = Lab(tmp_path, files={"app.py": PLANTED, REVIEWED_PATH: json.dumps(listed)})
+    payload = lab.run()
+    assert payload["conclusion"] == "failure"
+    assert "reviewed finding" in payload["error"]
 
 
-def test_codeql_gate_refuses_an_empty_report(tmp_path: Path) -> None:
-    report = tmp_path / "codeql.sarif"
-    report.write_text('{"runs": []}', encoding="utf-8")
-    with pytest.raises(ValueError, match="no runs"):
-        local_ci.gate_sarif(report)
+@pytest.mark.parametrize("name", [".gitleaks.toml", ".gitleaksignore", ".semgrepignore", ".bandit"])
+def test_repository_files_cannot_silence_a_scanner(tmp_path: Path, name: str) -> None:
+    lab = Lab(tmp_path, files={f"sub/{name}": "PLANTED-gitleaks\n"})
+    payload = lab.run()
+    # scanned under another name, reported under its real one
+    assert [f["file"] for f in payload["scanners"]["findings"]] == [f"sub/{name}"]
+    volume = next(a for c in lab.docker_calls() for a in c if a.endswith("-scanned:/work:ro"))
+    with tarfile.open(lab.root / f"{volume.split(':')[0]}.tar") as archive:
+        names = archive.getnames()
+    assert f"data/sub/{name}" not in names and f"data/sub/{name}.repo-file" in names
+    assert "data/.semgrepignore" in names and not any(n.startswith("data/.git/") for n in names)
+
+
+def _scanner_failure(lab: Lab, payload: dict) -> str:
+    assert payload["conclusion"] == "failure"
+    with pytest.raises(ValueError):
+        lab.verify()
+    return payload["error"] or _outputs(lab)
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_missing_tool_fails(lab: Lab, tool: str) -> None:
+    (lab.tools / tool / TOOL_FILES[tool]).unlink()
+    assert f"scanner tool is missing: {tool}" in _scanner_failure(lab, lab.run())
+
+
+def test_missing_tool_folder_fails(lab: Lab) -> None:
+    (lab.tools / "semgrep").rename(lab.root / "elsewhere")
+    payload = lab.run()
+    assert "scanner tool is missing: semgrep" in _scanner_failure(lab, payload)
+    assert set(_scan_codes(payload).values()) == {None}
+
+
+def test_other_tool_files_than_pinned_fail_before_any_scan(lab: Lab) -> None:
+    (lab.tools / "gitleaks" / "gitleaks").write_bytes(b"something else")
+    payload = lab.run()
+    assert "do not match the pinned digest" in _scanner_failure(lab, payload)
+    assert not _scan_codes(payload)["gitleaks"] == 0 and set(_scan_codes(payload).values()) == {None}
+
+
+def test_other_rules_than_pinned_fail(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, files={RULES_PATH: "rules: [changed]\n"})
+    assert "rules do not match" in _scanner_failure(lab, lab.run())
+
+
+def test_wrong_tool_version_fails(lab: Lab) -> None:
+    payload = lab.run(version="8.30.10")
+    _scanner_failure(lab, payload)
+    assert set(_scan_codes(payload).values()) == {None}
+
+
+@pytest.mark.parametrize("behaviour", [{"fail": "semgrep-install"}, {"fail": "semgrep-scan"},
+                                       {"hang": "semgrep-scan"}])
+def test_tool_that_does_not_finish_fails(tmp_path: Path, behaviour: dict) -> None:
+    plan = _plan()
+    plan["scanners"]["timeout_s"] = 2
+    lab = Lab(tmp_path, plan)
+    payload = lab.run(**behaviour)
+    _scanner_failure(lab, payload)
+    assert _scan_codes(payload)["semgrep"] != 0 and _scan_codes(payload)["bandit"] == 0
+
+
+@pytest.mark.parametrize("tool,output", [
+    ("gitleaks", ""), ("gitleaks", "not json"), ("gitleaks", "{}"),
+    ("trufflehog", "not json\n"), ("trufflehog", "{}\n"),
+    ("semgrep", "RAW-SECRET-VALUE"),
+    ("semgrep", '{"results": [], "errors": [{}], "paths": {"scanned": ["a"]}}'),
+    ("semgrep", '{"results": [], "errors": [], "skipped_rules": ["r"], "paths": {"scanned": ["a"]}}'),
+    ("bandit", ""), ("bandit", '{"results": [], "errors": [{}], "metrics": {"a": {}}}'),
+])
+def test_unreadable_output_fails(lab: Lab, tool: str, output: str) -> None:
+    payload = lab.run(output={tool: output})
+    _scanner_failure(lab, payload)
+    assert _scan_codes(payload)[tool] == 1
+    log = (lab.root / "out" / "logs" / f"{tool}-scan.log").read_text(encoding="utf-8")
+    assert "error" in log and "RAW-SECRET-VALUE" not in log
+
+
+@pytest.mark.parametrize("tool,output", [
+    ("semgrep", '{"results": [], "errors": [], "paths": {"scanned": []}}'),
+    ("bandit", '{"results": [], "errors": [], "metrics": {"_totals": {}}}'),
+])
+def test_nothing_scanned_fails(lab: Lab, tool: str, output: str) -> None:
+    payload = lab.run(output={tool: output})
+    _scanner_failure(lab, payload)
+    assert "scanned nothing" in (lab.root / "out" / "logs" / f"{tool}-scan.log").read_text(encoding="utf-8")
+
+
+def _finding(**changes) -> dict:
+    return {"tool": "gitleaks", "rule": "token", "file": "app.py", "line": 1,
+            "line_sha256": "0" * 64, "severity": "HIGH", **changes}
+
+
+@pytest.mark.parametrize("change,message", [
+    (lambda s: s["findings"].append(_finding()), "unreviewed finding"),
+    (lambda s: s["stale_reviewed"].append(["gitleaks", "r", "f", "0"]), "no longer match"),
+    (lambda s: s.update(rules_sha256="0" * 64), "not the pinned rules"),
+    (lambda s: s["tools"].pop("bandit"), "missing fields"),
+    (lambda s: s["tools"]["bandit"].update(version="1.0.0"), "version is not"),
+    (lambda s: s["tools"]["bandit"]["files"][0].update(sha256="0" * 64), "not the pinned files"),
+    (lambda s: s["tools"]["bandit"].update(sha256="0" * 64), "not the pinned files"),
+    (lambda s: s["tools"]["bandit"].update(files=[]), "records no files"),
+])
+def test_refuses_altered_scanner_section(passed: Lab, change, message: str) -> None:
+    _refused(passed, lambda payload: change(payload["scanners"]), message)
+
+
+def test_unfilled_tool_digest_fails_the_run_and_the_verifier(tmp_path: Path) -> None:
+    plan = _plan()
+    for name in TOOLS:
+        plan["scanners"]["tools"][name]["sha256"] = PLACEHOLDER
+    lab = Lab(tmp_path, plan)
+    assert "do not match the pinned digest" in _scanner_failure(lab, lab.run())
+    forged = lab.resigned(lambda p: p.update(conclusion="success", error=None, steps=[
+        {**s, "exit_code": 0, "duration_ms": 1, "log_sha256": "0" * 64} for s in p["steps"]]))
+    with pytest.raises(ValueError):
+        lab.verify(forged)
+
+
+def test_committed_scanner_files_are_consistent() -> None:
+    plan = parse_plan((ROOT / PLAN_PATH).read_bytes())["scanners"]
+    assert plan["rules"]["sha256"] == sha256_bytes((ROOT / plan["rules"]["path"]).read_bytes())
+    assert {name: tool["version"] for name, tool in plan["tools"].items()} == VERSIONS
+    # filled by the owner later: either still the unusable placeholder or a real digest
+    for tool in plan["tools"].values():
+        assert tool["sha256"] == PLACEHOLDER or re.fullmatch("[0-9a-f]{64}", tool["sha256"])
+    parse_reviewed(json.loads((ROOT / REVIEWED_PATH).read_bytes()))
+
+
+def test_tool_digest_command_prints_the_value_to_pin(lab: Lab, capsys) -> None:
+    assert local_ci.main(["--tool-digest", str(lab.tools / "gitleaks")]) == 0
+    assert capsys.readouterr().out.strip() == _pinned("gitleaks")
+
+
+def test_kill_signal_still_cleans_up(tmp_path: Path) -> None:
+    program = f"""
+import importlib.util, os, pathlib, signal
+spec = importlib.util.spec_from_file_location("cli", {str(ROOT / "scripts" / "local_ci.py")!r})
+cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
+def run(**kwargs):
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+    finally:
+        pathlib.Path("cleaned").write_text("yes")
+cli.run_local_ci = run
+cli.Ed25519VerdictSigner.from_private_pem = lambda data: None
+pathlib.Path("key").write_text("")
+cli.main(["--repo", ".", "--commit", "0", "--plan", "p", "--output", "o", "--signing-key", "key",
+          "--runner-id", "r", "--tools", "t"])
+"""
+    done = subprocess.run([sys.executable, "-c", program], cwd=tmp_path, capture_output=True, timeout=60)
+    assert done.returncode == 128 + signal.SIGTERM
+    assert (tmp_path / "cleaned").is_file()

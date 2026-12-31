@@ -1,0 +1,45 @@
+# Starter rules, not Echo Sentinel's set. Changing this file means updating its sha256 in the plan.
+rules:
+  - id: eval-or-exec
+    languages: [python]
+    severity: ERROR
+    message: eval or exec of a value that is not a literal
+    patterns:
+      - pattern-either:
+          - pattern: eval($X, ...)
+          - pattern: exec($X, ...)
+      - pattern-not: eval("...", ...)
+      - pattern-not: exec("...", ...)
+  - id: shell-command
+    languages: [python]
+    severity: ERROR
+    message: command run through a shell
+    pattern-either:
+      - pattern: subprocess.$F(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+  - id: unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: deserialization that can run code
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+      - pattern: marshal.loads(...)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load($X)
+  - id: tls-verification-off
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification turned off
+    pattern-either:
+      - pattern: $F(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+  - id: private-key-written-to-log
+    languages: [python]
+    severity: ERROR
+    message: private key material passed to print or a logger
+    pattern-either:
+      - pattern: print(..., $X.private_bytes(...), ...)
+      - pattern: logging.$F(..., $X.private_bytes(...), ...)

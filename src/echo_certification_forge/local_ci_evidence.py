@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .canonical import parse_utc_iso, require_identifier, require_sha256, sha256_bytes, utc_now
+from .local_ci_scanners import REVIEWED_PATH, TOOLS, fingerprint, parse_reviewed, tool_digest, tool_steps
 from .models import SignedVerdictEnvelope
 from .signing import TrustedPublicKeyRegistry
 
@@ -33,10 +34,11 @@ _STEP_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _ENVELOPE_FIELDS = {"payload", "signature_b64", "key_id", "public_key_pem"}
 _PAYLOAD_FIELDS = {
     "schema_name", "schema_version", "evidence_kind", "runner_id", "repository", "commit",
-    "tree", "plan_digest", "image", "packages", "started_at", "ended_at", "steps", "conclusion",
+    "tree", "plan_digest", "image", "packages", "scanners", "started_at", "ended_at", "steps", "conclusion",
     "error", "signing_key_id",
 }
 _STEP_FIELDS = {"name", "argv", "exit_code", "duration_ms", "log_sha256"}
+_FINDING_FIELDS = {"tool", "rule", "file", "line", "line_sha256", "severity"}
 
 
 def _require(condition: bool, message: str) -> None:
@@ -56,9 +58,9 @@ def strict_json(raw: bytes) -> dict[str, Any]:
     return value
 
 
-def _fields(value: Any, required: set[str], what: str, optional: frozenset[str] = frozenset()) -> None:
+def _fields(value: Any, required: set[str], what: str) -> None:
     _require(isinstance(value, dict), f"{what} must be an object")
-    unknown = sorted(set(value) - required - optional)
+    unknown = sorted(set(value) - required)
     _require(not unknown, f"{what} has unknown fields: {unknown}")
     missing = sorted(required - set(value))
     _require(not missing, f"{what} is missing fields: {missing}")
@@ -66,13 +68,34 @@ def _fields(value: Any, required: set[str], what: str, optional: frozenset[str] 
 
 def plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Every step of a plan, in the order it runs."""
-    return [*plan["install"], *plan["steps"], *plan.get("codeql", {}).get("steps", [])]
+    scanners = plan["scanners"]
+    return [*plan["install"], *plan["steps"], *(
+        {"name": name, "argv": argv, "timeout_s": scanners["timeout_s"]}
+        for tool in TOOLS
+        for name, argv in tool_steps(tool, scanners["tools"][tool]["version"])
+    )]
+
+
+def _scanner_plan(scanners: Any) -> None:
+    _fields(scanners, {"rules", "timeout_s", "tools"}, "plan scanners")
+    _fields(scanners["rules"], {"path", "sha256"}, "plan scanner rules")
+    _require(isinstance(scanners["rules"]["path"], str) and bool(scanners["rules"]["path"]),
+             "plan scanner rules path is missing")
+    require_sha256(str(scanners["rules"]["sha256"]), "plan scanner rules sha256")
+    _require(type(scanners["timeout_s"]) is int and scanners["timeout_s"] > 0,
+             "plan scanners timeout_s must be a positive integer")
+    _fields(scanners["tools"], set(TOOLS), "plan scanner tools")
+    for name, tool in scanners["tools"].items():
+        _fields(tool, {"version", "sha256"}, f"plan scanner {name}")
+        # sha256 is not checked for shape here: an unfilled value fails the run and the verifier.
+        _require(all(isinstance(tool[key], str) and tool[key] for key in tool),
+                 f"plan scanner {name} needs a version and a sha256")
 
 
 def parse_plan(raw: bytes) -> dict[str, Any]:
     plan = strict_json(raw)
-    _fields(plan, {"schema_version", "repository", "image", "packages", "install", "steps"}, "plan",
-            frozenset({"codeql"}))
+    _fields(plan, {"schema_version", "repository", "image", "packages", "install", "steps", "scanners"},
+            "plan")
     _require(plan["schema_version"] == SCHEMA_VERSION, "unsupported plan schema")
     _require(isinstance(plan["repository"], str) and plan["repository"], "plan repository is missing")
     _require(isinstance(plan["image"], str) and bool(_IMAGE_RE.fullmatch(plan["image"])),
@@ -81,13 +104,8 @@ def parse_plan(raw: bytes) -> dict[str, Any]:
     for names in plan["packages"].values():
         _require(isinstance(names, list) and all(isinstance(n, str) and n for n in names),
                  "plan packages entries must be lists of strings")
-    groups = [plan["install"], plan["steps"]]
-    if "codeql" in plan:
-        _fields(plan["codeql"], {"cli", "steps"}, "plan codeql")
-        _require(isinstance(plan["codeql"]["cli"], str) and plan["codeql"]["cli"],
-                 "plan codeql cli is missing")
-        groups.append(plan["codeql"]["steps"])
-    for group in groups:
+    _scanner_plan(plan["scanners"])
+    for group in (plan["install"], plan["steps"]):
         _require(isinstance(group, list) and group, "plan step lists must be non-empty")
         for step in group:
             _fields(step, {"name", "argv", "timeout_s"}, "plan step")
@@ -118,6 +136,36 @@ def git(repo: Path, *args: str) -> bytes:
         detail = completed.stderr.decode("utf-8", "replace").strip()[-500:]
         raise ValueError(f"git {args[0]} failed: {detail}")
     return completed.stdout
+
+
+def _verify_scanners(scanners: Any, plan: dict[str, Any], repo: Path, commit: str) -> None:
+    pinned = plan["scanners"]
+    _fields(scanners, {"rules_sha256", "tools", "findings", "stale_reviewed"}, "local CI scanners")
+    rules = git(repo, "show", f"{commit}:{pinned['rules']['path']}")
+    _require(scanners["rules_sha256"] == pinned["rules"]["sha256"] == sha256_bytes(rules),
+             "local CI scanner rules are not the pinned rules")
+    _fields(scanners["tools"], set(TOOLS), "local CI scanner tools")
+    for name, tool in scanners["tools"].items():
+        _fields(tool, {"version", "sha256", "files"}, f"local CI scanner {name}")
+        expected = require_sha256(pinned["tools"][name]["sha256"], f"pinned {name} sha256")
+        _require(tool["version"] == pinned["tools"][name]["version"], f"local CI {name} version is not pinned one")
+        _require(isinstance(tool["files"], list) and bool(tool["files"]), f"local CI {name} records no files")
+        for item in tool["files"]:
+            _fields(item, {"file", "sha256"}, f"local CI {name} file")
+        _require(tool["sha256"] == expected == tool_digest(tool["files"]),
+                 f"local CI {name} files are not the pinned files")
+
+    reviewed = parse_reviewed(strict_json(git(repo, "show", f"{commit}:{REVIEWED_PATH}")))
+    _require(isinstance(scanners["findings"], list), "local CI findings must be a list")
+    for finding in scanners["findings"]:
+        _fields(finding, _FINDING_FIELDS, "local CI finding")
+        _require(all(isinstance(finding[key], str) for key in _FINDING_FIELDS - {"line"}),
+                 "local CI finding is malformed")
+        _require(fingerprint(finding) in reviewed,
+                 f"local CI has an unreviewed finding: {finding['tool']} {finding['rule']} {finding['file']}")
+    stale = sorted(reviewed - {fingerprint(f) for f in scanners["findings"]})
+    _require(scanners["stale_reviewed"] == [list(item) for item in stale],
+             "local CI does not report the reviewed entries that no longer match")
 
 
 def verify_local_ci(
@@ -204,6 +252,7 @@ def verify_local_ci(
         require_sha256(step["log_sha256"], f"local CI step {name} log_sha256")
     _require(payload["conclusion"] == "success" and payload["error"] is None,
              "local CI run is not successful")
+    _verify_scanners(payload["scanners"], plan, repo, source_commit)
 
     started = parse_utc_iso(str(payload["started_at"]))
     ended = parse_utc_iso(str(payload["ended_at"]))

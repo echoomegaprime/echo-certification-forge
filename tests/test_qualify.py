@@ -14,8 +14,9 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 from echo_certification_forge.local_ci_evidence import PLAN_PATH, RUNNER_KEYS_PATH
+from echo_certification_forge.local_ci_scanners import REVIEWED_PATH
 from echo_certification_forge.signing import Ed25519VerdictSigner
-from test_release_forge import ROOT, Rig, _executable, _json, _record_payload, _refused, rig  # noqa: F401
+from test_release_forge import ROOT, Rig, _executable, _filled_plan, _json, _record_payload, _refused, rig  # noqa: F401
 
 SCRIPT = ROOT / "deploy" / "qualify.sh"
 BRANCH = "release-branch"
@@ -79,6 +80,7 @@ elif args[:1] == ["scripts/local_ci.py"]:
     output = Path(args[args.index("--output") + 1])
     output.mkdir(parents=True)
     shutil.copy(fake / "prepared-record.json", output / "local-ci-record.json")
+    (fake / "local_ci.args").write_text("\n".join(args))
     did("local_ci")
 else:
     os.execv(sys.executable, [sys.executable, *args])
@@ -157,10 +159,12 @@ def build(rig: Rig) -> Build:  # noqa: F811
     source = rig.root / "source-tree"
     for folder in ("src", "contracts", "policies"):
         shutil.copytree(ROOT / folder, source / folder, ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
-    for name in ("scripts/master_acceptance.py", "scripts/p3_forge_acceptance.py", PLAN_PATH,
+    for name in ("scripts/master_acceptance.py", "scripts/p3_forge_acceptance.py", REVIEWED_PATH,
+                 "deploy/local-ci/semgrep-rules.yml",
                  "artifacts/p2_forge_acceptance.json", "artifacts/p3_forge_acceptance.json"):
         (source / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, source / name)
+    (source / PLAN_PATH).write_bytes(_filled_plan())
     _json(source / RUNNER_KEYS_PATH, {"schema_version": "1.0.0", "runner_key_ids": [signer.key_id]})
     _executable(source / "scripts/run_p4_gate.sh", FAKE_P4)
     _git(source, "init", "-q", "-b", BRANCH)
@@ -191,6 +195,8 @@ def test_a_green_run_is_accepted_by_the_release_script(build: Build) -> None:
     assert all(f"=0 commit={build.sha}" in line for line in lines[:-1])
     p7 = build.work / "candidate/artifacts/p7_acceptance_report.json"
     assert any(line.endswith(f"report={sha256(p7.read_bytes()).hexdigest()}") for line in lines)
+    fake_root = next(build.rig.root.rglob("local_ci.args")).read_text().splitlines()
+    assert fake_root[fake_root.index("--tools") + 1] == str(build.base / "scanners")
     checked = build.seal_check()
     assert checked.returncode == 0, checked.stdout + checked.stderr
     assert "CI verified: own-machine-run runner hammer" in checked.stdout

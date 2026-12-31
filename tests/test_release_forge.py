@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from echo_certification_forge.canonical import to_utc_iso, utc_now
 from echo_certification_forge.local_ci_evidence import PLAN_PATH, RUNNER_KEYS_PATH, parse_plan, plan_steps
+from echo_certification_forge.local_ci_scanners import REVIEWED_PATH, tool_digest
 from echo_certification_forge.signing import Ed25519VerdictSigner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -590,17 +591,31 @@ def test_the_script_names_no_commit_or_run() -> None:
 # --- own-machine CI evidence -----------------------------------------------------------------
 
 
+def _filled_plan() -> bytes:
+    """The committed plan with the scanner digests an owner would fill in."""
+    plan = json.loads((ROOT / PLAN_PATH).read_bytes())
+    for tool in plan["scanners"]["tools"].values():
+        tool["sha256"] = tool_digest([{"file": "tool", "sha256": "0" * 64}])
+    return json.dumps(plan).encode()
+
+
 def _record_payload(
     signer: Ed25519VerdictSigner, sha: str, tree_id: str, *, age: timedelta = timedelta(0), **changes: object
 ) -> dict:
-    plan_raw = (ROOT / PLAN_PATH).read_bytes()
+    plan_raw = _filled_plan()
     plan = parse_plan(plan_raw)
+    files = [{"file": "tool", "sha256": "0" * 64}]
     now = utc_now() - age
     return {
         "schema_name": "echo.certforge.local-ci-record", "schema_version": "1.0.0",
         "evidence_kind": "own-machine-run", "runner_id": "hammer", "repository": plan["repository"],
         "commit": sha, "tree": tree_id, "plan_digest": sha256(plan_raw).hexdigest(),
         "image": plan["image"], "packages": [{"file": "a-1-py3-none-any.whl", "sha256": "0" * 64}],
+        "scanners": {
+            "rules_sha256": plan["scanners"]["rules"]["sha256"], "findings": [], "stale_reviewed": [],
+            "tools": {name: {"version": tool["version"], "sha256": tool["sha256"], "files": files}
+                      for name, tool in plan["scanners"]["tools"].items()},
+        },
         "started_at": to_utc_iso(now - timedelta(minutes=5)), "ended_at": to_utc_iso(now),
         "steps": [{"name": s["name"], "argv": s["argv"], "exit_code": 0, "duration_ms": 1, "log_sha256": "0" * 64}
                   for s in plan_steps(plan)],
@@ -615,7 +630,9 @@ def _runner_record(
     signer = signer or Ed25519VerdictSigner.generate()
     candidate = rig.work / "candidate"
     (candidate / "deploy/local-ci").mkdir(parents=True, exist_ok=True)
-    (candidate / PLAN_PATH).write_bytes((ROOT / PLAN_PATH).read_bytes())
+    (candidate / PLAN_PATH).write_bytes(_filled_plan())
+    for name in (REVIEWED_PATH, "deploy/local-ci/semgrep-rules.yml"):
+        (candidate / name).write_bytes((ROOT / name).read_bytes())
     _json(candidate / RUNNER_KEYS_PATH, {"schema_version": "1.0.0", "runner_key_ids": [signer.key_id]})
     payload = _record_payload(signer, SHA, f"{7:040d}", age=age, **changes)
     _json(rig.work / "local-ci-record.json", asdict(signer.sign_payload(payload)))

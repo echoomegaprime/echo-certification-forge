@@ -14,13 +14,14 @@
     {"name": "p6-acceptance", "argv": ["python", "scripts/p6_acceptance.py"], "timeout_s": 600},
     {"name": "p7-acceptance", "argv": ["python", "scripts/p7_acceptance.py"], "timeout_s": 600}
   ],
-  "codeql": {
-    "cli": "codeql",
-    "steps": [
-      {"name": "codeql-version", "argv": ["codeql", "version"], "timeout_s": 120},
-      {"name": "codeql-database", "argv": ["codeql", "database", "create", "/scratch/database", "--language=python", "--source-root=/work", "--ram=3000", "--threads=0"], "timeout_s": 900},
-      {"name": "codeql-analyze", "argv": ["codeql", "database", "analyze", "/scratch/database", "codeql/python-queries:codeql-suites/python-security-extended.qls", "--format=sarif-latest", "--output=/scratch/codeql.sarif", "--sarif-category=/language:python", "--ram=3000", "--threads=0"], "timeout_s": 1800},
-      {"name": "codeql-gate", "argv": ["python", "scripts/local_ci.py", "--gate-sarif", "/scratch/codeql.sarif"], "timeout_s": 120}
-    ]
+  "scanners": {
+    "rules": {"path": "deploy/local-ci/semgrep-rules.yml", "sha256": "21f747b6f31862280fdc1eb8ff2ef4bf2131522baaea1a600adb8c71fd2c18f8"},
+    "timeout_s": 900,
+    "tools": {
+      "gitleaks": {"version": "8.30.1", "sha256": "FILL-IN-SHA256-FROM-THE-REAL-MACHINE"},
+      "trufflehog": {"version": "3.101.0", "sha256": "FILL-IN-SHA256-FROM-THE-REAL-MACHINE"},
+      "semgrep": {"version": "1.190.0", "sha256": "FILL-IN-SHA256-FROM-THE-REAL-MACHINE"},
+      "bandit": {"version": "1.9.4", "sha256": "FILL-IN-SHA256-FROM-THE-REAL-MACHINE"}
+    }
   }
 }

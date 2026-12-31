@@ -126,7 +126,7 @@ then run `sudo systemctl start echo-certforge-dispatcher-2.service`.
 1. **Qualify** on HAMMER, one exact commit:
    `bash deploy/qualify.sh <full-sha> <branch> <base-dir>`. `<base-dir>` holds the bare repository
    `source.git`, `tools/cosign/cosign`, `tools/trivy/trivy` and, for own-machine evidence,
-   `runner-key.pem` ([LOCAL_CI.md](LOCAL_CI.md)). It writes `<base-dir>/run-<sha12>/status.txt`.
+   `runner-key.pem` and the `scanners/` folder ([LOCAL_CI.md](LOCAL_CI.md)). It writes `<base-dir>/run-<sha12>/status.txt`.
    It holds no release key and deploys nothing. A red step leaves the others running; any red line
    blocks the release. To run the same commit again, move the run folder aside.
 2. **Seal** where the release key is: `release_forge.sh seal <full-sha> <run-folder> --check`, then
@@ -136,7 +136,7 @@ then run `sudo systemctl start echo-certforge-dispatcher-2.service`.
 3. **Deploy**: `release_forge.sh deploy <full-sha> <run-folder> --check`, then without `--check`.
 
 The owner must approve: adding a runner key to `deploy/local-ci/runner-keys.json` (once, before the
-commit is qualified), using own-machine evidence instead of a hosted run, the seal, and the deploy.
+commit is qualified), the scanner digests in the plan and every entry in `reviewed-findings.json`, using own-machine evidence instead of a hosted run, the seal, and the deploy.
 
 ## Secret scan
 
