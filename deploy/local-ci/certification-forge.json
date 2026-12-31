@@ -2,6 +2,7 @@
   "schema_version": "1.0.0",
   "repository": "echoomegaprime/echo-certification-forge",
   "image": "python:3.13@sha256:c755b9da2bbf247d2ee0b9ea65436657f28b6e16fe086a8f5a3db99eea1d46de",
+  "packages": {"extras": ["dev"], "also": ["editables"]},
   "install": [
     {"name": "venv", "argv": ["python", "-m", "venv", "/deps/venv"], "timeout_s": 300},
     {"name": "install", "argv": ["python", "-m", "pip", "install", "-e", ".[dev]"], "timeout_s": 900}

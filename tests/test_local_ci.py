@@ -30,6 +30,13 @@ from echo_certification_forge.signing import Ed25519VerdictSigner
 ROOT = Path(__file__).parents[1]
 IMAGE = "python:3.13@sha256:" + "1" * 64
 RELEASE_KEY_ID = "ed25519:" + "0" * 32
+PYPROJECT = """[build-system]
+requires = ["backend>=1"]
+[project]
+dependencies = ["library>=2"]
+[project.optional-dependencies]
+dev = ["tester"]
+"""
 
 
 def _script(name: str):
@@ -52,6 +59,7 @@ def _plan() -> dict:
         "schema_version": "1.0.0",
         "repository": REPOSITORY,
         "image": IMAGE,
+        "packages": {"extras": ["dev"], "also": ["editables"]},
         "install": [_step("install", "python", "-m", "pip", "install", "-e", ".")],
         "steps": [_step("tests", "python", "-m", "pytest"), _step("acceptance", "python", "check.py")],
     }
@@ -89,6 +97,7 @@ class Lab:
             PLAN_PATH: json.dumps(self.plan),
             RUNNER_KEYS_PATH: json.dumps({"schema_version": "1.0.0", "runner_key_ids": [self.signer.key_id]}),
             "check.py": "print('ok')\n",
+            "pyproject.toml": PYPROJECT,
         })
         self.calls = root / "calls.jsonl"
         self.behaviour = root / "behaviour.json"
@@ -113,11 +122,24 @@ if args[0] == "run":
             encoding="utf-8",
         )
 
+        self.pip_calls = root / "pip.jsonl"
+        self.pip = root / "pip_stub.py"
+        self.pip.write_text(
+            f"""import json, pathlib, sys
+with open({str(self.pip_calls)!r}, "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+destination = pathlib.Path(sys.argv[sys.argv.index("--dest") + 1])
+(destination / "library-2.0-py3-none-any.whl").write_bytes(b"wheel bytes")
+""",
+            encoding="utf-8",
+        )
+
     def run(self, **behaviour: str) -> dict:
         self.behaviour.write_text(json.dumps(behaviour), encoding="utf-8")
         return local_ci.run_local_ci(
             repo=self.repo, commit=self.commit, plan_path=PLAN_PATH, output=self.root / "out",
             signer=self.signer, runner_id="hammer", docker=(sys.executable, str(self.stub)),
+            pip=(sys.executable, str(self.pip)),
         )
 
     def record(self) -> dict:
@@ -168,10 +190,12 @@ def test_valid_record_passes(passed: Lab) -> None:
     assert "github" not in text and "hosted" not in text
 
 
-def test_containers_are_locked_down_and_only_install_has_a_network(passed: Lab) -> None:
+def test_containers_are_locked_down_and_none_has_a_network(passed: Lab) -> None:
     calls = passed.docker_calls()
     runs = [call for call in calls if call[0] == "run"]
-    assert [call[call.index("--network") + 1] for call in runs] == ["bridge", "none", "none"]
+    started = [call for call in calls if call[0] in ("run", "create")]
+    assert started and all(call[call.index("--network") + 1] == "none" for call in started)
+    assert all(call.count("--network") == 1 for call in started)
     for call in runs:
         joined = " ".join(call)
         for flag in ("--cap-drop ALL", "--security-opt no-new-privileges", "--read-only",
@@ -273,6 +297,56 @@ def test_copied_files_belong_to_the_unprivileged_user(tmp_path: Path) -> None:
         members = archive.getmembers()
     assert {member.name for member in members} == {"data", "data/file"}
     assert all(member.uid == member.gid == 1000 for member in members)
+
+
+def test_dependencies_are_downloaded_here_and_installed_offline(passed: Lab) -> None:
+    asked = json.loads(passed.pip_calls.read_text().splitlines()[0])
+    assert asked[0] == "download"
+    assert asked[asked.index("--only-binary") + 1] == ":all:"
+    assert asked[asked.index("--retries") + 1] == "0"
+    assert asked[asked.index("--") + 1:] == ["backend>=1", "library>=2", "tester", "editables"]
+    assert passed.record()["payload"]["packages"] == [
+        {"file": "library-2.0-py3-none-any.whl", "sha256": sha256_bytes(b"wheel bytes")}
+    ]
+    install = [call for call in passed.docker_calls() if call[0] == "run"][0]
+    assert {"PIP_NO_INDEX=1", "PIP_FIND_LINKS=/wheels"} <= set(install)
+    assert any(arg.endswith("-wheels:/wheels:ro") for arg in install)
+
+
+def test_failed_download_fails_the_run_once_and_starts_nothing(lab: Lab) -> None:
+    with lab.pip.open("a") as stub:
+        stub.write("sys.exit(1)\n")
+    payload = lab.run()
+    assert payload["conclusion"] == "failure"
+    assert "download failed" in payload["error"]
+    assert payload["packages"] == []
+    assert len(lab.pip_calls.read_text().splitlines()) == 1  # no retry
+    assert not lab.calls.exists()
+    assert (lab.root / "out" / "logs" / "download.log").is_file()
+
+
+@pytest.mark.parametrize("requirement", [
+    "--index-url=http://example.invalid", "pkg @ https://example.invalid/pkg.tar.gz",
+    "https://example.invalid/pkg.whl",
+])
+def test_requirement_that_pip_would_read_as_option_or_url_is_refused(tmp_path: Path, requirement: str) -> None:
+    plan = _plan()
+    plan["packages"]["also"] = [requirement]
+    lab = Lab(tmp_path, plan)
+    payload = lab.run()
+    assert payload["conclusion"] == "failure" and "unsupported requirement" in payload["error"]
+    assert not lab.pip_calls.exists()
+
+
+@pytest.mark.parametrize("packages,message", [
+    ([], "no installed packages"),
+    ([{"file": "a.whl", "sha256": "abc"}], "SHA-256"),
+    ([{"file": "a.tar.gz", "sha256": "0" * 64}], "not a wheel"),
+    ([{"file": "a.whl", "sha256": "0" * 64}] * 2, "twice"),
+    ([{"file": "a.whl", "sha256": "0" * 64, "url": "x"}], "unknown fields"),
+])
+def test_refuses_bad_package_list(passed: Lab, packages: list, message: str) -> None:
+    _refused(passed, lambda p: p.update(packages=packages), message)
 
 
 # --- refusals --------------------------------------------------------------------------------

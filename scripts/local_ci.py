@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Run one repository's checks at one exact commit in throwaway containers and sign the result.
 
-The committed plan is the list of checks. Source is copied into Docker volumes, so containers see
-no host path, no Docker socket, no environment from this machine and never the signing key. Only
-the dependency install has a network. See docs/LOCAL_CI.md.
+The committed plan is the list of checks. This machine downloads the dependencies as wheels and
+records their hashes; source and wheels are copied into Docker volumes. No container has a
+network, a host path, the Docker socket, this machine's environment or the signing key.
+See docs/LOCAL_CI.md.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -44,6 +47,9 @@ _UID = 1000
 _LIMITS = ("--memory", "4g", "--memory-swap", "4g", "--cpus", "2", "--pids-limit", "512")
 _PATH = "/deps/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
 _SETUP_TIMEOUT_S = 1800
+_DOWNLOAD_TIMEOUT_S = 900
+_OFFLINE = ("PIP_NO_INDEX=1", "PIP_FIND_LINKS=/wheels")
+_GLIBC = (36, 35, 34, 33, 32, 31, 28, 27, 24, 17, 12, 5)
 
 
 def checkout(repo: Path, commit: str, destination: Path) -> str:
@@ -62,6 +68,50 @@ def verify_checkout(directory: Path, commit: str, tree: str) -> None:
         raise ValueError("checkout commit or tree changed")
     if git(directory, "status", "--porcelain", "--untracked-files=all", "--ignored").strip():
         raise ValueError("checkout has local changes or untracked files")
+
+
+def requirements(source: Path, packages: dict[str, list[str]]) -> list[str]:
+    """What an isolated editable install needs: build backend, dependencies and extras."""
+    project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    wanted = [*project["build-system"]["requires"], *project["project"].get("dependencies", [])]
+    for extra in packages["extras"]:
+        wanted += project["project"]["optional-dependencies"][extra]
+    wanted += packages["also"]
+    for item in wanted:
+        # pip would read these as options or URLs, and a URL source runs its build on this machine
+        if not isinstance(item, str) or item.startswith("-") or "@" in item or "://" in item:
+            raise ValueError(f"unsupported requirement: {item!r}")
+    return wanted
+
+
+def download(wanted: list[str], destination: Path, log: Path, pip: tuple[str, ...]) -> list[dict[str, str]]:
+    """Download wheels for the container on this machine; return each file name and sha256."""
+    destination.mkdir()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(),
+                                                          platform.machine().lower())
+    tags = [f"manylinux_2_{minor}_{machine}" for minor in _GLIBC]
+    tags += [f"manylinux2014_{machine}", f"linux_{machine}"]
+    command = [
+        *pip, "download", "--dest", str(destination), "--retries", "0",
+        "--only-binary", ":all:",  # building a source package would run its code here
+        "--implementation", "cp", "--python-version", "3.13", "--abi", "cp313",
+        *(part for tag in tags for part in ("--platform", tag)),
+        "--", *wanted,
+    ]
+    with log.open("wb") as handle:
+        completed = subprocess.run(
+            command, cwd=destination, stdin=subprocess.DEVNULL, stdout=handle,
+            stderr=subprocess.STDOUT, timeout=_DOWNLOAD_TIMEOUT_S, check=False,
+        )
+    if completed.returncode != 0:
+        raise RuntimeError(f"dependency download failed with exit code {completed.returncode}")
+    files = [
+        {"file": path.name, "sha256": sha256_bytes(path.read_bytes())}
+        for path in sorted(destination.iterdir())
+    ]
+    if not files:
+        raise RuntimeError("dependency download produced no files")
+    return files
 
 
 class Containers:
@@ -115,11 +165,11 @@ class Containers:
             raise RuntimeError(f"docker cp failed: {detail}")
         self._docker("rm", helper)
 
-    def command(self, name: str, argv: list[str], mounts: list[str], network: str,
-                path: str) -> list[str]:
+    def command(self, name: str, argv: list[str], mounts: list[str], path: str,
+                env: tuple[str, ...]) -> list[str]:
         command = [
             *self.docker, "run", "--rm", "--name", name,
-            "--network", network,
+            "--network", "none",
             *_LIMITS,
             "--read-only",
             "--tmpfs", "/tmp:rw,exec,nosuid,size=2g",
@@ -129,17 +179,19 @@ class Containers:
             "--env", "HOME=/tmp",
             "--env", f"PATH={path}",
         ]
+        for value in env:
+            command += ["--env", value]
         for mount in mounts:
             command += ["-v", mount]
         return [*command, "-w", "/work", self.image, *argv]
 
-    def run(self, step: dict[str, Any], log: Path, *, mounts: list[str], network: str = "none",
-            path: str = _PATH) -> int:
+    def run(self, step: dict[str, Any], log: Path, *, mounts: list[str], path: str = _PATH,
+            env: tuple[str, ...] = ()) -> int:
         name = f"{self.prefix}-{step['name']}"
         self.names.append(name)
         with log.open("wb") as handle:
             process = subprocess.Popen(
-                self.command(name, step["argv"], mounts, network, path),
+                self.command(name, step["argv"], mounts, path, env),
                 stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
             )
             try:
@@ -174,7 +226,7 @@ def codeql_distribution(cli: str) -> Path:
     return directory
 
 
-def execute(plan: dict[str, Any], source: Path, logs: Path, docker: tuple[str, ...],
+def execute(plan: dict[str, Any], source: Path, wheels: Path, logs: Path, docker: tuple[str, ...],
             results: dict[str, dict[str, Any]]) -> None:
     """Run the plan in order, filling ``results``; stop at the first failed step."""
     containers = Containers(plan["image"], docker)
@@ -202,8 +254,10 @@ def execute(plan: dict[str, Any], source: Path, logs: Path, docker: tuple[str, .
     try:
         deps = containers.volume("deps")
         containers.fill(deps, logs.parent / "empty")
-        if not phase(plan["install"], mounts=[fresh_source("install"), f"{deps}:/deps"],
-                     network="bridge"):
+        packages = containers.volume("wheels")
+        containers.fill(packages, wheels)
+        if not phase(plan["install"], env=_OFFLINE,
+                     mounts=[fresh_source("install"), f"{deps}:/deps", f"{packages}:/wheels:ro"]):
             return
         if not phase(plan["steps"], mounts=[fresh_source("checks"), f"{deps}:/deps:ro"]):
             return
@@ -233,6 +287,7 @@ def run_local_ci(
     signer: Ed25519VerdictSigner,
     runner_id: str,
     docker: tuple[str, ...] = ("docker",),
+    pip: tuple[str, ...] = (sys.executable, "-m", "pip"),
 ) -> dict[str, Any]:
     """Run the plan committed at ``commit`` and write the signed record, pass or fail."""
     require_identifier(runner_id, "runner_id")
@@ -259,10 +314,13 @@ def run_local_ci(
         }
         started = utc_now()
         error = None
+        packages: list[dict[str, str]] = []
         try:
-            execute(plan, source, work / "logs", docker, results)
+            packages = download(requirements(source, plan["packages"]), work / "wheels",
+                                work / "logs" / "download.log", pip)
+            execute(plan, source, work / "wheels", work / "logs", docker, results)
             verify_checkout(source, commit, tree)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as failure:
             error = f"{type(failure).__name__}: {failure}"[:1000]
         finally:
             for log in (work / "logs").iterdir():
@@ -278,6 +336,7 @@ def run_local_ci(
             "tree": tree,
             "plan_digest": sha256_bytes(plan_raw),
             "image": plan["image"],
+            "packages": packages,
             "started_at": to_utc_iso(started),
             "ended_at": to_utc_iso(utc_now()),
             "steps": list(results.values()),

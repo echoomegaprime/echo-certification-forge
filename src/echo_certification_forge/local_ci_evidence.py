@@ -33,7 +33,7 @@ _STEP_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _ENVELOPE_FIELDS = {"payload", "signature_b64", "key_id", "public_key_pem"}
 _PAYLOAD_FIELDS = {
     "schema_name", "schema_version", "evidence_kind", "runner_id", "repository", "commit",
-    "tree", "plan_digest", "image", "started_at", "ended_at", "steps", "conclusion",
+    "tree", "plan_digest", "image", "packages", "started_at", "ended_at", "steps", "conclusion",
     "error", "signing_key_id",
 }
 _STEP_FIELDS = {"name", "argv", "exit_code", "duration_ms", "log_sha256"}
@@ -71,12 +71,16 @@ def plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
 
 def parse_plan(raw: bytes) -> dict[str, Any]:
     plan = strict_json(raw)
-    _fields(plan, {"schema_version", "repository", "image", "install", "steps"}, "plan",
+    _fields(plan, {"schema_version", "repository", "image", "packages", "install", "steps"}, "plan",
             frozenset({"codeql"}))
     _require(plan["schema_version"] == SCHEMA_VERSION, "unsupported plan schema")
     _require(isinstance(plan["repository"], str) and plan["repository"], "plan repository is missing")
     _require(isinstance(plan["image"], str) and bool(_IMAGE_RE.fullmatch(plan["image"])),
              "plan image must be pinned by digest")
+    _fields(plan["packages"], {"extras", "also"}, "plan packages")
+    for names in plan["packages"].values():
+        _require(isinstance(names, list) and all(isinstance(n, str) and n for n in names),
+                 "plan packages entries must be lists of strings")
     groups = [plan["install"], plan["steps"]]
     if "codeql" in plan:
         _fields(plan["codeql"], {"cli", "steps"}, "plan codeql")
@@ -173,6 +177,15 @@ def verify_local_ci(
     _require(isinstance(payload["image"], str) and bool(_IMAGE_RE.fullmatch(payload["image"])),
              "local CI image is not pinned by digest")
     _require(payload["image"] == plan["image"], "local CI image is not the planned image")
+
+    packages = payload["packages"]
+    _require(isinstance(packages, list) and packages, "local CI records no installed packages")
+    for package in packages:
+        _fields(package, {"file", "sha256"}, "local CI package")
+        _require(isinstance(package["file"], str) and package["file"].endswith(".whl"),
+                 "local CI package is not a wheel file")
+        require_sha256(str(package["sha256"]), "local CI package sha256")
+    _require(len({p["file"] for p in packages}) == len(packages), "local CI lists a package twice")
 
     steps = payload["steps"]
     expected = plan_steps(plan)
