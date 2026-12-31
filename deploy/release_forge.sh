@@ -38,7 +38,7 @@ export TMPDIR=$W/tmp HOME=${HOME:-/home/forge} PYTHONDONTWRITEBYTECODE=1
 # holds <expression>: true only if the JSON object d on stdin satisfies it. Python, not jq, so the
 # tests of this script also run in the check container, which has no jq.
 holds() {
-  python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"
+  python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if eval("(" + sys.argv[1] + ")") else 1)' "$1"
 }
 
 # The last status.txt line for one gate at this commit: a later red run beats an earlier green one.
