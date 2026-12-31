@@ -23,8 +23,11 @@ The CodeQL gate fails on any result of level `error` or security severity 7.0 an
 - **We own the machine.** A person with root, or with the signing key, can make up a passing
   record. A hosted run is witnessed by someone else; this is our own word.
 - **One test does not run.** `test_real_docker_sandbox_runs_benign_and_blocks_network` skips,
-  because containers get no Docker. A hosted runner has Docker and runs it. Until that is closed,
-  run it by hand on the host: `python -m pytest -q tests/test_t4p8_sandbox.py`. Nothing enforces this.
+  because containers get no Docker. A hosted runner has Docker and runs it. `deploy/qualify.sh`
+  runs it on the host and `release_forge.sh` will not seal or deploy without that green line. The
+  signed record itself does not cover it.
+- **A new test that needs a missing tool would skip silently.** The check image is `python:3.13`,
+  which has fewer tools than a hosted runner (no `jq`, for one). Read the skip count in `pytest.log`.
 - **Dependencies are recorded, not pinned.** The repository has no hash-locked requirements file.
   Each run takes the newest versions that satisfy `pyproject.toml`, from the host's pip index, as
   a hosted run would. The verifier checks that they are listed, not that they are the right ones.

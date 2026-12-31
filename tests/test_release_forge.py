@@ -7,13 +7,18 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from echo_certification_forge.canonical import to_utc_iso, utc_now
+from echo_certification_forge.local_ci_evidence import PLAN_PATH, RUNNER_KEYS_PATH, parse_plan, plan_steps
+from echo_certification_forge.signing import Ed25519VerdictSigner
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "release_forge.sh"
@@ -23,8 +28,8 @@ OLD = "c3" * 20
 API, D1, D2 = "echo-certforge", "echo-certforge-dispatcher", "echo-certforge-dispatcher-2"
 
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or not all(shutil.which(t) for t in ("bash", "flock", "jq")),
-    reason="release_forge.sh needs bash, flock and jq",
+    sys.platform == "win32" or not all(shutil.which(t) for t in ("bash", "flock")),
+    reason="release_forge.sh needs bash and flock",
 )
 
 # One program plays systemctl and deploy_forge.sh so both see the same service state.
@@ -99,12 +104,13 @@ state_file.write_text(json.dumps(units))
 '''
 
 FAKE_GIT = r'''#!/usr/bin/env bash
-while [ "$1" != rev-parse ] && [ "$1" != status ] && [ "$1" != archive ]; do
+while [ "$1" != rev-parse ] && [ "$1" != status ] && [ "$1" != archive ] && [ "$1" != show ]; do
   [ "$1" = -C ] && { repo=$2; shift; }
   shift
 done
 case "$1" in
-  rev-parse) cat "$FAKE_ROOT/head" ;;
+  rev-parse) case "$2" in *tree*) printf '%040d\n' 7 ;; *) cat "$FAKE_ROOT/head" ;; esac ;;
+  show) cat "$repo/${2#*:}" ;;
   status) cat "$FAKE_ROOT/dirty" ;;
   archive) tar -c -C "$repo" policies ;;
 esac
@@ -128,6 +134,7 @@ from echo_certification_forge.product_readiness import create_product_readiness_
 from echo_certification_forge.signing import Ed25519VerdictSigner
 
 args = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+Path(__file__).with_name("master-args.json").write_text(json.dumps(args))
 now = datetime.now(UTC)
 envelope = create_product_readiness_envelope(
     signer=Ed25519VerdictSigner.from_private_pem(Path(args["--signing-key"]).read_bytes()),
@@ -146,7 +153,10 @@ out.mkdir(parents=True, exist_ok=True)
 (out / "product-readiness.json").write_text(json.dumps(asdict(envelope)))
 '''
 
-GATES = ("ci install rc", "ci compileall rc", "ci verify_p1 rc", "ci p6 rc", "ci p7 rc", "ci pytest rc", "P4 exit")
+GATES = (
+    "ci install rc", "ci compileall rc", "ci verify_p1 rc", "ci p6 rc", "ci p7 rc", "ci pytest rc", "P4 exit",
+    "ci docker-sandbox rc",
+)
 REPORTS = {
     "ci verify_p1 rc": "candidate/artifacts/p1_verification_report.json",
     "ci p6 rc": "candidate/artifacts/p6_acceptance.summary.json",
@@ -386,6 +396,10 @@ def test_a_report_left_by_another_run_is_refused(rig: Rig, gate: str) -> None:
     ("p4-runs/run/p4_hostile_result.json", {"failed_checks": ["escape"]}, "P4 report is not a completed gate"),
     ("candidate/artifacts/p2_forge_acceptance.json", {"passed": False}, "P2"),
     ("adapter/adapter-acceptance-report.json", {"adapter_gate": "BLOCK"}, "P5"),
+    ("p4-runs/run/p4_hostile_result.json", {"passed": "yes"}, "P4 report is not a completed gate"),
+    ("p4-runs/run/p4_hostile_result.json", {"run_outcome": "ABORTED"}, "P4 report is not a completed gate"),
+    ("p4-runs/run/p4_hostile_result.json", {"completed_phase_gate": "P3"}, "P4 report is not a completed gate"),
+    ("work/hosted-ci.json", {"status": "in_progress"}, "hosted CI not green"),
     ("work/hosted-ci.json", {"headSha": OTHER}, "hosted CI not green"),
     ("work/hosted-ci.json", {"conclusion": "failure"}, "hosted CI not green"),
 ])
@@ -571,3 +585,122 @@ def test_the_script_names_no_commit_or_run() -> None:
     import re
 
     assert not re.search(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b|20\d{6}", text)
+
+
+# --- own-machine CI evidence -----------------------------------------------------------------
+
+
+def _record_payload(
+    signer: Ed25519VerdictSigner, sha: str, tree_id: str, *, age: timedelta = timedelta(0), **changes: object
+) -> dict:
+    plan_raw = (ROOT / PLAN_PATH).read_bytes()
+    plan = parse_plan(plan_raw)
+    now = utc_now() - age
+    return {
+        "schema_name": "echo.certforge.local-ci-record", "schema_version": "1.0.0",
+        "evidence_kind": "own-machine-run", "runner_id": "hammer", "repository": plan["repository"],
+        "commit": sha, "tree": tree_id, "plan_digest": sha256(plan_raw).hexdigest(),
+        "image": plan["image"], "packages": [{"file": "a-1-py3-none-any.whl", "sha256": "0" * 64}],
+        "started_at": to_utc_iso(now - timedelta(minutes=5)), "ended_at": to_utc_iso(now),
+        "steps": [{"name": s["name"], "argv": s["argv"], "exit_code": 0, "duration_ms": 1, "log_sha256": "0" * 64}
+                  for s in plan_steps(plan)],
+        "conclusion": "success", "error": None, "signing_key_id": signer.key_id, **changes,
+    }
+
+
+def _runner_record(
+    rig: Rig, signer: Ed25519VerdictSigner | None = None, *, age: timedelta = timedelta(0), **changes: object
+) -> Ed25519VerdictSigner:
+    """Put a signed own-machine record, its public key and the committed allow-list in place."""
+    signer = signer or Ed25519VerdictSigner.generate()
+    candidate = rig.work / "candidate"
+    (candidate / "deploy/local-ci").mkdir(parents=True, exist_ok=True)
+    (candidate / PLAN_PATH).write_bytes((ROOT / PLAN_PATH).read_bytes())
+    _json(candidate / RUNNER_KEYS_PATH, {"schema_version": "1.0.0", "runner_key_ids": [signer.key_id]})
+    payload = _record_payload(signer, SHA, f"{7:040d}", age=age, **changes)
+    _json(rig.work / "local-ci-record.json", asdict(signer.sign_payload(payload)))
+    (rig.work / "runner-key.pub.pem").write_text(signer.public_key_pem)
+    (rig.work / "hosted-ci.json").unlink(missing_ok=True)
+    return signer
+
+
+def test_seal_with_an_own_machine_record(rig: Rig) -> None:
+    _runner_record(rig)
+    result = rig.run("seal")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"CI evidence: own-machine-run ({rig.work / 'local-ci-record.json'})" in result.stdout
+    assert "CI verified: own-machine-run runner hammer" in result.stdout
+    assert f"SEALED {SHA} with CI evidence: own-machine-run" in result.stdout
+    evidence = rig.report.parent / "seal-evidence"
+    for name in ("local-ci-record.json", "runner-key.pub.pem"):
+        assert (evidence / name).read_bytes() == (rig.work / name).read_bytes()
+    assert not (evidence / "ci.json").exists()
+    args = json.loads((rig.root / "master-args.json").read_text())
+    assert args["--local-ci"] == str(evidence / "local-ci-record.json")
+    assert args["--local-ci-public-key"] == str(evidence / "runner-key.pub.pem")
+    assert "--ci" not in args
+    deployed = rig.run("deploy")
+    assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+
+
+def test_seal_with_a_hosted_run_says_so(rig: Rig) -> None:
+    result = rig.run("seal")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"CI evidence: hosted-run ({rig.work / 'hosted-ci.json'})" in result.stdout
+    args = json.loads((rig.root / "master-args.json").read_text())
+    assert "--ci" in args and "--local-ci" not in args
+
+
+def test_both_kinds_of_ci_evidence_are_refused(rig: Rig) -> None:
+    hosted = (rig.work / "hosted-ci.json").read_bytes()
+    _runner_record(rig)
+    (rig.work / "hosted-ci.json").write_bytes(hosted)
+    _refused(rig.run("seal"), "keep exactly one")
+    assert not rig.report.exists()
+
+
+def test_no_ci_evidence_is_refused(rig: Rig) -> None:
+    (rig.work / "hosted-ci.json").unlink()
+    _refused(rig.run("seal"), "no CI evidence")
+
+
+def test_a_record_without_its_public_key_is_refused(rig: Rig) -> None:
+    _runner_record(rig)
+    (rig.work / "runner-key.pub.pem").unlink()
+    _refused(rig.run("seal"), "runner public key missing")
+
+
+@pytest.mark.parametrize("changes, reason", [
+    ({"commit": OTHER}, "exact source commit"),
+    ({"conclusion": "failure"}, "not successful"),
+    ({"age": timedelta(hours=25)}, "older than 24 hours"),
+])
+def test_a_bad_own_machine_record_is_refused(rig: Rig, changes: dict, reason: str) -> None:
+    _runner_record(rig, **changes)
+    _refused(rig.run("seal"), reason)
+    assert not rig.report.exists()
+
+
+def test_a_record_signed_with_the_release_key_is_refused(rig: Rig) -> None:
+    release = Ed25519VerdictSigner.from_private_pem((rig.state / "run-signing-key.pem").read_bytes())
+    _runner_record(rig, release)
+    _refused(rig.run("seal"), "differ from the release signing key")
+    assert not rig.report.exists()
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("gate", ["ci docker-sandbox rc", "ci local_ci rc", "ci anything else"])
+def test_any_red_line_stops_both_kinds_of_release(rig: Rig, own: bool, gate: str) -> None:
+    if own:
+        _runner_record(rig)
+    rig.write_status(extra=f"01:00:00Z {gate}=1 commit={SHA}")
+    _refused(rig.run("seal"), f"gate not green for {SHA}: {gate}")
+    assert not rig.report.exists()
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_the_docker_sandbox_line_is_required_for_both_kinds(rig: Rig, own: bool) -> None:
+    if own:
+        _runner_record(rig)
+    rig.write_status(drop="ci docker-sandbox rc")
+    _refused(rig.run("seal"), "gate not green for " + SHA + ": ci docker-sandbox rc")

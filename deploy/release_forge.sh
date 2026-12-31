@@ -35,6 +35,12 @@ DEPLOY_LOCK=${CERTFORGE_DEPLOY_LOCK:-/run/lock/echo-certforge-deploy.lock}
 mkdir -p "$W/tmp"
 export TMPDIR=$W/tmp HOME=${HOME:-/home/forge} PYTHONDONTWRITEBYTECODE=1
 
+# holds <expression>: true only if the JSON object d on stdin satisfies it. Python, not jq, so the
+# tests of this script also run in the check container, which has no jq.
+holds() {
+  python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if eval(sys.argv[1]) else 1)' "$1"
+}
+
 # The last status.txt line for one gate at this commit: a later red run beats an earlier green one.
 green() {
   local line
@@ -53,6 +59,31 @@ green_report() {
   [ "${digest%% *}" = "$GATE_REPORT" ] || stop "$2 is not the report of this gate run"
 }
 
+# A gate this script does not know by name still counts: its latest line for this commit must be green.
+no_red_gate() {
+  local red
+  red=$(sed -nE "s/^[^ ]+ (.+)=([0-9]+) commit=$SHA( report=[0-9a-f]{64})?\$/\2 \1/p" "$W/status.txt" |
+    awk '{rc=$1; sub(/^[0-9]+ /, ""); last[$0]=rc} END {for (gate in last) if (last[gate] != "0") print gate}' |
+    paste -sd, -) || stop "cannot read status.txt"
+  [ -z "$red" ] || stop "gate not green for $SHA: $red"
+}
+
+# Sets CI_KIND and CI_FILE. A hosted run and an own-machine record are never mixed.
+ci_evidence() {
+  local hosted=$W/hosted-ci.json own=$W/local-ci-record.json
+  [ ! -e "$hosted" ] || [ ! -e "$own" ] || stop "both $hosted and $own are present; keep exactly one"
+  if [ -e "$own" ]; then
+    CI_KIND=own-machine-run CI_FILE=$own
+    [ -f "$W/runner-key.pub.pem" ] || stop "runner public key missing: $W/runner-key.pub.pem"
+  else
+    CI_KIND=hosted-run CI_FILE=$hosted
+    [ -f "$hosted" ] || stop "no CI evidence: need $hosted or $own"
+    holds "d['status']=='completed' and d['conclusion']=='success' and d['headSha']=='$SHA'" \
+      <"$hosted" || stop "hosted CI not green for $SHA"
+  fi
+  log "CI evidence: $CI_KIND ($CI_FILE)"
+}
+
 all_gates() {
   local head dirty found step
   [ -f "$W/status.txt" ] || stop "no status.txt in $W"
@@ -64,9 +95,8 @@ all_gates() {
     src scripts tests policies contracts deploy acceptance pyproject.toml \
     artifacts/p2_forge_acceptance.json artifacts/p3_forge_acceptance.json)
   [ -z "$dirty" ] || stop "candidate source modified"
-  jq -e --arg s "$SHA" '.status=="completed" and .conclusion=="success" and .headSha==$s' \
-    "$W/hosted-ci.json" >/dev/null || stop "hosted CI not green for $SHA"
-  for step in install compileall pytest; do green "ci $step rc"; done
+  ci_evidence
+  for step in install compileall pytest docker-sandbox; do green "ci $step rc"; done
   green_report "ci verify_p1 rc" "$C/artifacts/p1_verification_report.json"
   green_report "ci p6 rc" "$C/artifacts/p6_acceptance.summary.json"
   green_report "ci p7 rc" "$C/artifacts/p7_acceptance_report.json"
@@ -77,12 +107,16 @@ all_gates() {
     stop "no P4 report"
   P4=$(awk -v d="$GATE_REPORT" '$1==d {sub(/^[^ ]+ +/, ""); print; exit}' <<<"$found")
   [ -n "$P4" ] || stop "no P4 report matching the P4 gate line"
-  jq -e --arg s "$SHA" '.completed_phase_gate=="P4" and .run_outcome=="COMPLETE" and .passed==true
-    and .source_commit==$s and ((.failed_checks//[])|length==0)' "$P4" >/dev/null ||
+  holds "d['completed_phase_gate']=='P4' and d['run_outcome']=='COMPLETE' and d['passed'] is True
+    and d['source_commit']=='$SHA' and not d.get('failed_checks')" <"$P4" ||
     stop "P4 report is not a completed gate for $SHA"
 
-  # The same validators master_acceptance.py applies when it signs.
-  PYTHONPATH=$C/src "$PY" - "$C" "$SHA" "$P4" "$ADAPTER_REPORT" "$W/hosted-ci.json" <<'PY' || stop "gate evidence rejected"
+  no_red_gate
+
+  # The same validators master_acceptance.py applies when it signs. An own-machine record must not
+  # be signed with the release key, whose public half is read here.
+  PYTHONPATH=$C/src "$PY" - "$C" "$SHA" "$P4" "$ADAPTER_REPORT" "$CI_FILE" "$CI_KIND" \
+    "$W/runner-key.pub.pem" "$STATE/trusted-public-keys/run-signing-key.pem" <<'PY' || stop "gate evidence rejected"
 import importlib.util
 import sys
 from pathlib import Path
@@ -101,12 +135,23 @@ for name, path, check in (
     ("P6", artifacts / "p6_acceptance.summary.json", m._p6),
     ("P7", artifacts / "p7_acceptance_report.json", m._p7),
     ("SDK", root / "contracts" / "certforge-sdk-capabilities.v1.json", m._sdk),
-    ("CI", Path(sys.argv[5]), lambda v: m._ci(v, sha)),
 ):
     try:
         m._gate(name, path, check)
     except (OSError, ValueError) as error:
         raise SystemExit(f"{name}: {error}")
+ci_file, kind = Path(sys.argv[5]), sys.argv[6]
+try:
+    if kind == "own-machine-run":
+        from echo_certification_forge.signing import TrustedPublicKeyRegistry
+
+        release = TrustedPublicKeyRegistry.empty().add_pem(Path(sys.argv[8]).read_text(encoding="ascii"))
+        gate = m._local_ci_gate(ci_file, Path(sys.argv[7]), sha, release)
+        print("CI verified:", gate["evidence_kind"], "runner", gate["runner_id"])
+    else:
+        m._gate("CI", ci_file, lambda v: m._ci(v, sha))
+except (OSError, ValueError) as error:
+    raise SystemExit(f"CI: {error}")
 p3 = m._load(artifacts / "p3_forge_acceptance.json")[0]
 for name, digest in p3["source_identity"].items():
     if m.sha256_bytes((root / name).read_bytes()) != digest:
@@ -136,7 +181,7 @@ PY
 }
 
 seal() {
-  local key=$STATE/run-signing-key.pem stamp tree_dir tree
+  local key=$STATE/run-signing-key.pem stamp tree_dir tree ci_args
   all_gates
   [ ! -e "$REPORT" ] || stop "readiness already exists: $REPORT"
   [ -r "$key" ] || stop "signing key not readable: $key"
@@ -156,7 +201,14 @@ print(_tree_digest(Path(sys.argv[1])))' "$tree_dir")
   cp "$C/artifacts/p6_acceptance.summary.json" "$EV/p6.json"
   cp "$C/artifacts/p7_acceptance_report.json" "$EV/p7.json"
   cp "$C/contracts/certforge-sdk-capabilities.v1.json" "$EV/sdk.json"
-  cp "$W/hosted-ci.json" "$EV/ci.json"
+  if [ "$CI_KIND" = own-machine-run ]; then
+    cp "$CI_FILE" "$EV/local-ci-record.json"
+    cp "$W/runner-key.pub.pem" "$EV/runner-key.pub.pem"
+    ci_args=(--local-ci "$EV/local-ci-record.json" --local-ci-public-key "$EV/runner-key.pub.pem")
+  else
+    cp "$CI_FILE" "$EV/ci.json"
+    ci_args=(--ci "$EV/ci.json")
+  fi
   PYTHONPATH=$C/src "$PY" "$C/scripts/master_acceptance.py" \
     --fixture "$C/acceptance/master-imperfect-app" --output "$OUT" \
     --source-commit "$SHA" --source-tree-sha256 "$tree" --signing-key "$key" \
@@ -164,9 +216,9 @@ print(_tree_digest(Path(sys.argv[1])))' "$tree_dir")
     --rule-manifest "$C/policies/mandatory-rules.v2.json" \
     --p1 "$EV/p1.json" --p2 "$EV/p2.json" --p3 "$EV/p3.json" --p4 "$EV/p4.json" \
     --p5 "$EV/p5.json" --p6 "$EV/p6.json" --p7 "$EV/p7.json" \
-    --sdk "$EV/sdk.json" --ci "$EV/ci.json" --run-id "master-${SHA:0:7}-$stamp"
+    --sdk "$EV/sdk.json" "${ci_args[@]}" --run-id "master-${SHA:0:7}-$stamp"
   verify_readiness
-  log "SEALED $SHA"
+  log "SEALED $SHA with CI evidence: $CI_KIND"
 }
 
 prop() { systemctl show "$1.service" --property "$2" --value; }
@@ -372,7 +424,7 @@ PY
     log "$D2 left $D2_STATE, bound to $SHA"
   fi
   status=$(curl -fsS "http://127.0.0.1:${CERTFORGE_PROD_PORT:-8309}/v1/status")
-  jq -e --arg s "$SHA" '.release_verdict=="PRODUCTION_READY" and .source_commit==$s' <<<"$status" >/dev/null ||
+  holds "d['release_verdict']=='PRODUCTION_READY' and d['source_commit']=='$SHA'" <<<"$status" ||
     stop "live status is not PRODUCTION_READY for $SHA"
   trap - EXIT
   curl -sS -o /dev/null -w 'public status http %{http_code}\n' https://cert.echo-op.com/v1/status || true
