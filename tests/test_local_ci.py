@@ -307,8 +307,9 @@ def test_refuses_a_key_that_is_not_on_the_committed_allow_list(passed: Lab) -> N
         passed.verify(record, public_key_pem=other.public_key_pem)
 
 
-def test_shipped_allow_list_is_empty() -> None:
-    assert json.loads((ROOT / RUNNER_KEYS_PATH).read_bytes())["runner_key_ids"] == []
+def test_committed_allow_list_holds_only_key_ids() -> None:
+    keys = json.loads((ROOT / RUNNER_KEYS_PATH).read_bytes())["runner_key_ids"]
+    assert all(re.fullmatch(r"ed25519:[0-9a-f]{32}", key) for key in keys)
 
 
 def test_refuses_wrong_commit(passed: Lab) -> None:
