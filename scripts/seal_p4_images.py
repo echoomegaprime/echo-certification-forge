@@ -381,7 +381,7 @@ def main() -> int:
     parser.add_argument("--attestation-private-key", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--build-host-identity", default="forge:192.168.1.220:rootful-docker")
+    parser.add_argument("--build-host-identity", required=True, help="Machine that built the images")
     args = parser.parse_args()
 
     require(len(args.source_commit) == 40, "source commit must be exact")

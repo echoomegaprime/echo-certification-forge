@@ -5,7 +5,8 @@
 # (generate_p4_attestation_key.py, build_p4_images.py, seal_p4_images.py,
 # p4_hostile_acceptance.py) so a full P4 gate run is repeatable instead of ad-hoc.
 #
-# MUST run on FORGE (rootful Docker + the pinned base image + cosign/trivy/clamav).
+# Needs rootful Docker + the pinned base image + cosign/trivy/clamav (FORGE or HAMMER).
+# The sealed records name the machine this really runs on; there is no override.
 # It clones the repo at an EXACT commit, builds all 12 role images from that
 # commit, seals their identities, then runs the 14-step hostile-acceptance gate
 # and prints the verdict. Nothing is faked; every step fails closed.
@@ -65,6 +66,10 @@ command -v docker >/dev/null || die "docker not on PATH"
 docker image inspect "python:3.12-alpine@${BASE_DIGEST}" >/dev/null 2>&1 || die "pinned base image absent: python:3.12-alpine@${BASE_DIGEST}"
 docker image inspect "${CLAMAV_IMAGE}" >/dev/null 2>&1 || die "pinned clamav image absent: ${CLAMAV_IMAGE}"
 "${PY}" -c 'import cryptography, pydantic' 2>/dev/null || die "python ${PY} lacks cryptography/pydantic"
+[[ "$(docker info --format '{{.SecurityOptions}}')" != *rootless* ]] || die "docker is rootless"
+BUILD_HOST_IP="$(ip -4 route get 192.0.2.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+[[ -n "${BUILD_HOST_IP}" ]] || die "cannot tell this machine's address"
+BUILD_HOST_IDENTITY="$(hostname -s):${BUILD_HOST_IP}:rootful-docker"
 
 RUN_DIR="${WORK_ROOT}/${TAG_PREFIX}-${RUN_LABEL}"
 SRC="${RUN_DIR}/src"
@@ -127,6 +132,7 @@ log "sealing image identities ..."
   --base-digest "${BASE_DIGEST}" \
   --trivy "${TRIVY}" \
   --attestation-private-key "${KEYS}/p4-attestation-private.pem" \
+  --build-host-identity "${BUILD_HOST_IDENTITY}" \
   --output-dir "${SEALED}" \
   --manifest "${SEALED}/manifest.json"
 log "sealed manifest: ${SEALED}/manifest.json"
