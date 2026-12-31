@@ -71,3 +71,11 @@ def test_deploy_default_manifest_digest_matches_the_enforced_pin() -> None:
     default = re.search(r'TRUSTED_MANIFEST_SHA256="\$\{ECHO_CERTFORGE_TRUSTED_MANIFEST_SHA256:-([0-9a-f]{64})\}"',
                         script)
     assert pinned and default and default.group(1) == pinned.group(1)
+
+
+def test_role_image_builds_survive_a_slow_package_download() -> None:
+    for role in ROLES:
+        dockerfile = _text(f"images/{role}/Dockerfile")
+        assert "PIP_DEFAULT_TIMEOUT=120" in dockerfile, role
+        assert "PIP_RETRIES=10" in dockerfile, role
+        assert "--require-hashes" in dockerfile, role
