@@ -112,12 +112,14 @@ P2 and P3 evidence is the copy committed at that commit; P3's recorded source di
 `deploy` refuses while a run is claimed or executing, copies the database into the work folder,
 keeps the second dispatcher off while `deploy_forge.sh` promotes, then rewrites only the two release
 lines of its `10-release.conf`. A second dispatcher that was stopped or failed is bound but not
-started; one that is not installed is not created. On any failure its drop-in and running state are
-put back. `RESTORE OF echo-certforge-dispatcher-2 FAILED` means they were not: the lines after it
+started; one that is not installed is not created. On any failure its drop-in is put back, and so is
+its running state if the current release link still points where it did. `RESTORE OF echo-certforge-dispatcher-2 FAILED` means they were not: the lines after it
 give the state left behind.
 
-If the failure comes after `deploy_forge.sh` succeeded, the API and first dispatcher stay on the
-new release while the second dispatcher gets its old binding back. Check all three before leaving.
+If the release link has changed (the new code is live, for instance when a check fails after
+`deploy_forge.sh` succeeded), the second dispatcher is left stopped, because its old binding does not
+match that code. The API and first dispatcher stay as they are. Check all three, settle the release,
+then run `sudo systemctl start echo-certforge-dispatcher-2.service`.
 
 ## Secret scan
 

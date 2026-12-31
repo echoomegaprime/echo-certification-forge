@@ -234,8 +234,13 @@ bind_second_dispatcher() {
   sudo -n systemctl daemon-reload
 }
 
+# The release the current link points to, or "none". readlink -f alone names a missing link itself.
+current_release() {
+  if [ -e "$CURRENT_LINK" ]; then readlink -f "$CURRENT_LINK"; else echo none; fi
+}
+
 restore_second_dispatcher() {
-  local rc=$? ok=1 state conf unit states=''
+  local rc=$? ok=1 state conf unit states='' now
   trap - EXIT
   trap '' INT TERM HUP
   set +e
@@ -257,7 +262,8 @@ restore_second_dispatcher() {
     fi
   fi
   sudo -n systemctl daemon-reload || ok=0
-  if [ "$D2_STATE" = active ]; then
+  now=$(current_release)
+  if [ "$D2_STATE" = active ] && [ "$now" = "$PREV" ]; then
     sudo -n systemctl start "$D2.service" || ok=0
     sleep "$SETTLE_S"
     state=$(prop "$D2" ActiveState)
@@ -267,14 +273,17 @@ restore_second_dispatcher() {
     [ "$state" != active ] || ok=0
   fi
   for unit in "$API" "$D1" "$D2"; do states+=" $unit=$(prop "$unit" ActiveState)"; done
-  if [ "$ok" = 1 ]; then
+  if [ "$ok" = 1 ] && [ "$D2_STATE" = active ] && [ "$now" != "$PREV" ]; then
+    log "$D2 LEFT STOPPED because the release changed (was $PREV, now $now); drop-in $conf"
+    log "once the release state is settled, start it with: sudo systemctl start $D2.service"
+  elif [ "$ok" = 1 ]; then
     log "$D2 restored: $state (was $D2_STATE), drop-in $conf"
   else
     log "!!!!!!!! RESTORE OF $D2 FAILED !!!!!!!!" >&2
     log "!! $D2 is '$state', was '$D2_STATE'" >&2
     log "!! drop-in $D2CONF: $conf" >&2
   fi
-  log "FAILED rc=$rc; services:$states; current release: $(readlink -f "$CURRENT_LINK")"
+  log "FAILED rc=$rc; services:$states; current release: $now"
   [ "$rc" != 0 ] || rc=1
   exit "$rc"
 }
@@ -293,7 +302,7 @@ prove_running() {
 }
 
 deploy() {
-  local api_pid service_db release status prev copy umask_was
+  local api_pid service_db release status copy umask_was
   all_gates
   verify_readiness
   no_run_in_flight
@@ -310,8 +319,8 @@ deploy() {
 
   exec 8>"${CERTFORGE_RELEASE_LOCK:-/run/lock/echo-certforge-release.lock}"
   flock -n 8 || stop "another release is already running"
-  prev=$(readlink -f "$CURRENT_LINK") || prev=none
-  log "previous release $prev"
+  PREV=$(current_release)
+  log "previous release $PREV"
   umask_was=$(umask)
   umask 077 # the drop-in copy and the database copy are private
   if [ "$D2_LOAD" = loaded ]; then
@@ -367,7 +376,7 @@ PY
     stop "live status is not PRODUCTION_READY for $SHA"
   trap - EXIT
   curl -sS -o /dev/null -w 'public status http %{http_code}\n' https://cert.echo-op.com/v1/status || true
-  log "DEPLOYED $SHA previous=$prev"
+  log "DEPLOYED $SHA previous=$PREV"
 }
 
 "$MODE"

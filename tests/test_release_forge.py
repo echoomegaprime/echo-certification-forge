@@ -76,7 +76,7 @@ if args[0] == "deploy":
     release = fake / "releases" / sha
     release.mkdir(parents=True)
     (release / ".certforge-release-sha").write_text(sha + "\n")
-    link.unlink()
+    link.unlink(missing_ok=True)
     link.symlink_to(release)
     for name in ("echo-certforge", "echo-certforge-dispatcher"):
         start(name, ["ECHO_CERTFORGE_SOURCE_COMMIT=" + sha])
@@ -452,17 +452,40 @@ def test_deploy_refuses_when_the_database_cannot_be_read(rig: Rig) -> None:
     assert rig.calls() == []
 
 
-@pytest.mark.parametrize("flags", [{"fail_deploy": True}, {"wrong_commit": D1}, {"wrong_commit": D2}])
-def test_a_failure_puts_the_second_dispatcher_back(rig: Rig, flags: dict) -> None:
+def _forget_previous_release(rig: Rig, previous: bool) -> None:
+    if not previous:
+        (rig.root / "current").unlink()
+
+
+@pytest.mark.parametrize("previous", [True, False])
+def test_failure_with_the_release_unchanged_restarts_the_second_dispatcher(rig: Rig, previous: bool) -> None:
     rig.seal_ok()
+    _forget_previous_release(rig, previous)
     before = rig.dropin.read_text()
-    rig.flag(**flags)
+    rig.flag(fail_deploy=True)
     result = rig.run("deploy")
     _refused(result, f"{D2} restored: active (was active), drop-in as before")
-    if "wrong_commit" in flags:
-        assert f"{flags['wrong_commit']} not bound to {SHA}" in result.stderr
     assert rig.dropin.read_text() == before
     assert rig.units()[D2]["ActiveState"] == "active"
+
+
+@pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("unit", [D1, D2])
+def test_failure_after_the_release_changed_leaves_the_second_dispatcher_stopped(
+    rig: Rig, unit: str, previous: bool
+) -> None:
+    rig.seal_ok()
+    _forget_previous_release(rig, previous)
+    before = rig.dropin.read_text()
+    rig.flag(wrong_commit=unit)
+    result = rig.run("deploy")
+    _refused(result, f"{D2} LEFT STOPPED because the release changed")
+    assert f"{unit} not bound to {SHA}" in result.stderr
+    assert f"sudo systemctl start {D2}.service" in result.stdout
+    assert rig.dropin.read_text() == before
+    assert rig.units()[D2]["ActiveState"] == "inactive"
+    # Only the deploy itself may have started it, before the failing check.
+    assert rig.calls()[-2:] == [f"systemctl stop {D2}.service", "systemctl daemon-reload"]
     assert "DEPLOYED" not in result.stdout
 
 
